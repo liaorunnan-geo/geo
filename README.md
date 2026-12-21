@@ -32,6 +32,12 @@ geo/
 - [ ] GEO 策略文档
 - [ ] 第一轮实验与效果追踪
 
+## 基础设施
+
+- [x] 腾讯云服务器接入（119.29.166.205，详见 `docs/server.md`）
+- [x] 对外服务上线：http://119.29.166.205:16688 （docker compose 部署，FastAPI 门户/健康检查）
+- [x] CI/CD：push 到 main 自动同步服务器并重建服务（`.github/workflows/deploy.yml`）
+
 ## 兄弟项目
 
 - `ad-traffic`：广告投放项目（付费流量）

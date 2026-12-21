@@ -1,0 +1,35 @@
+name: 部署到腾讯云服务器
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 同步代码到服务器
+        uses: burnett01/rsync-deployments@7.0.1
+        with:
+          switches: -avzr --delete --exclude=".git/" --exclude=".secrets/" --exclude="__pycache__/"
+          path: ./
+          remote_path: /home/ubuntu/geo/
+          remote_host: ${{ secrets.GEO_SERVER_HOST }}
+          remote_user: ${{ secrets.GEO_SERVER_USER }}
+          remote_key: ${{ secrets.GEO_SERVER_SSH_KEY }}
+
+      - name: 服务器上重建并重启服务
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.GEO_SERVER_HOST }}
+          username: ${{ secrets.GEO_SERVER_USER }}
+          key: ${{ secrets.GEO_SERVER_SSH_KEY }}
+          script: |
+            set -e
+            cd /home/ubuntu/geo
+            docker compose up -d --build
+            docker compose ps
