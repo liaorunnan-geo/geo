@@ -15,7 +15,7 @@ jobs:
       - name: 同步代码到服务器
         uses: burnett01/rsync-deployments@7.0.1
         with:
-          switches: -avzr --delete --exclude=".git/" --exclude=".secrets/" --exclude="__pycache__/"
+          switches: -avzr --delete --exclude=".git/" --exclude=".secrets/" --exclude="__pycache__/" --exclude=".env"
           path: ./
           remote_path: /home/ubuntu/geo/
           remote_host: ${{ secrets.GEO_SERVER_HOST }}

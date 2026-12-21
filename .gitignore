@@ -14,3 +14,4 @@ desktop.ini
 
 # 机密：密码/密钥仅存本机，绝不上传
 .secrets/
+.env

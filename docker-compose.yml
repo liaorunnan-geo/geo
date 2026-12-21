@@ -1,3 +1,7 @@
+# GEO 项目服务编排：门户 + PostgreSQL + Neo4j + Milvus(standalone)
+# 数据库一律绑定 127.0.0.1（仅本机/SSH 隧道访问），只有 geo-web 对外（16688）
+# 密码经 .env 注入（.env 只存在于服务器与本机 .secrets/，不进 git）
+
 services:
   geo-web:
     build: .
@@ -13,3 +17,127 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+    networks: [geo-net]
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: geo-postgres
+    restart: unless-stopped
+    env_file: [.env]
+    # 小内存机型参数收敛（总内存 3.6G）
+    command: >
+      postgres -c shared_buffers=128MB -c effective_cache_size=512MB
+      -c work_mem=8MB -c maintenance_work_mem=64MB -c max_connections=50
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432"
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [geo-net]
+
+  neo4j:
+    image: neo4j:5.26-community
+    container_name: geo-neo4j
+    restart: unless-stopped
+    env_file: [.env]  # NEO4J_AUTH=neo4j/<password>
+    environment:
+      NEO4J_server_memory_heap_initial__size: 384m
+      NEO4J_server_memory_heap_max__size: 384m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      - neo4j_data:/data
+    ports:
+      - "127.0.0.1:7474:7474"   # Browser（SSH 隧道访问）
+      - "127.0.0.1:7687:7687"   # Bolt
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7687"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks: [geo-net]
+
+  # ---- Milvus standalone 依赖：etcd + minio ----
+  etcd:
+    image: milvusdb/etcd:3.5.14-r2
+    container_name: geo-milvus-etcd
+    restart: unless-stopped
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - etcd_data:/etcd
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [geo-net]
+
+  minio:
+    image: minio/minio:latest
+    container_name: geo-milvus-minio
+    restart: unless-stopped
+    env_file: [.env]  # MINIO_ROOT_USER / MINIO_ROOT_PASSWORD
+    command: server /minio_data --console-address ":9001"
+    volumes:
+      - minio_data:/minio_data
+    # 不发布端口：仅容器内网供 milvus 使用
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks: [geo-net]
+
+  milvus:
+    image: milvusdb/milvus:v2.5.4
+    container_name: geo-milvus
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "127.0.0.1:19530:19530"  # gRPC（SDK 连接）
+      - "127.0.0.1:9091:9091"    # healthz/metrics
+    mem_limit: 1536m
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9091/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks: [geo-net]
+
+volumes:
+  pg_data:
+  neo4j_data:
+  etcd_data:
+  minio_data:
+  milvus_data:
+
+networks:
+  geo-net:

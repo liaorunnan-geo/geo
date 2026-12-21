@@ -17,6 +17,23 @@
 - 启动：`cd /home/ubuntu/geo && docker compose up -d --build`
 - 验证：`curl http://119.29.166.205:16688/health` → `{"status":"ok"}`
 
+## 数据服务（docker compose，2026-12-22 部署）
+
+| 服务 | 镜像 | 地址 | 说明 |
+|------|------|------|------|
+| PostgreSQL | postgres:16-alpine | 127.0.0.1:5432 | 库 geo / 用户 geo，小内存参数收敛 |
+| Neo4j | neo4j:5.26-community | 127.0.0.1:7474 (Browser) / 7687 (Bolt) | heap 384m + pagecache 256m |
+| Milvus | milvusdb/milvus:v2.5.4 | 127.0.0.1:19530 (gRPC) / 9091 (healthz) | standalone 模式 |
+| etcd | milvusdb/etcd:3.5.14-r2 | 容器内网 | Milvus 依赖 |
+| MinIO | minio/minio:latest | 容器内网（不暴露） | Milvus 对象存储 |
+
+- **数据库全部绑定 127.0.0.1，不公网暴露**；本地访问走 SSH 隧道：
+  `ssh -L 5432:127.0.0.1:5432 -L 7474:127.0.0.1:7474 -L 7687:127.0.0.1:7687 -L 19530:127.0.0.1:19530 ubuntu@119.29.166.205`
+- 密码：服务器 `/home/ubuntu/geo/.env`（权限 600）与本机 `.secrets/db.json` 一致，不进 git；CI rsync 已 `--exclude=".env"` 保护
+- 内存预算：pg 512m / neo4j 1g / etcd 256m / minio 384m / milvus 1536m（mem_limit 硬顶）；swap 已扩至 4G、swappiness=10
+- 数据卷：pg_data / neo4j_data / etcd_data / minio_data / milvus_data（docker volume）
+- 注意：MinIO 用 latest 而非锁定版本（锁定 tag 拉取超时，见 PITFALLS G-006）
+
 ## CI/CD
 
 - GitHub Actions：`.github/workflows/deploy.yml`，push 到 `main` 触发
