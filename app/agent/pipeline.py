@@ -96,6 +96,8 @@ def run_job(job_id: int):
 
         params = normalizer.normalize_params(extracted.get("params"))
         _log(db, job, f"清洗标准化完成，有效参数 {len(params)} 条")
+        if not params:
+            _log(db, job, "⚠ 未提取到任何参数：源文本可能不含规格信息，建议人工补充或换来源")
 
         # 落库：新建草稿商品或追加到已有商品
         product = db.get(Product, job.product_id) if job.product_id else None

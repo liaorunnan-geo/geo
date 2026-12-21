@@ -14,8 +14,8 @@ def pdf_to_text(path: str) -> str:
             if t.strip():
                 pages.append(t)
     text = "\n".join(pages).strip()
-    if not text:
-        raise ValueError("PDF 未提取到文本（可能是扫描件）；请改用截图 + 多模态 LLM，或人工录入")
+    if len(text) < 60:
+        raise ValueError("PDF 基本没有文字层（疑似扫描件/图片版说明书），无法自动提取；请改用截图配合多模态 LLM，或人工录入")
     return text
 
 

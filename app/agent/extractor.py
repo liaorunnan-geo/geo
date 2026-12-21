@@ -74,7 +74,9 @@ def extract(text: str) -> dict:
     lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 6]
     first_line = next((ln for ln in lines if "：" not in ln and ":" not in ln), "")
     if first_line:
-        clean = re.sub(r"\s*(?:产品规格|规格书|商品规格|产品参数|参数表|商品详情|产品介绍)\s*$", "", first_line).strip()
+        clean = re.sub(r"^【[^】]{1,40}】\s*", "", first_line).strip() or first_line
+        clean = re.sub(r"\s*(?:产品规格|规格书|商品规格|产品参数|参数表|商品详情|产品介绍)\s*$", "", clean).strip()
+        clean = re.sub(r"\s*[-_–—][^-_–—]{1,14}(?:商城|官网|旗舰店|京东|天猫|淘宝|苏宁)\s*$", "", clean).strip()
         product["name"] = re.sub(r"\s+", " ", clean or first_line)[:80]
 
     # 品牌
@@ -175,5 +177,46 @@ def extract(text: str) -> dict:
         m = re.search(scene, text)
         if m:
             _add(params, "适用场景", scene, "适用", "", f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    # ---- 参数表型排版补充（如官网规格表：'额定功率（W）' 换行 '50'、'长452x宽400x高1350'）----
+    def _has(key):
+        return any(p["key"] == key for p in params)
+
+    if not _has("功率"):
+        m = re.search(r"(?:额定功率|输入功率|电机功率|功率)\s*[（(]\s*[Ww瓦]?\s*[）)]\s*[:：]?\s*(\d+(?:\.\d+)?)", text)
+        if m:
+            _add(params, "技术参数", "功率", m.group(1), "W", f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    if not _has("噪声"):
+        m = re.search(r"(?:最大)?噪[声音]值?\s*[（(]\s*(?:dB|分贝)?\s*[）)]\s*[:：]?\s*(\d+(?:\.\d+)?)", text)
+        if m:
+            _add(params, "技术参数", "噪声", m.group(1), "dB", f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    if not _has("风量"):
+        m = re.search(r"风量\s*[（(]\s*(m3/min|m³/min|立方米/分钟|m³/h|m3/h|CFM)\s*[）)]\s*[:：]?\s*(\d+(?:\.\d+)?)", text)
+        if m:
+            _add(params, "技术参数", "风量", m.group(2), UNIT_ALIASES.get(m.group(1), m.group(1)),
+                 f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    if not _has("尺寸"):
+        m = re.search(r"长\s*(\d{2,4}(?:\.\d+)?)\s*(?:mm|毫米)?\s*[xX×\*]\s*宽\s*(\d{2,4}(?:\.\d+)?)\s*(?:mm|毫米)?\s*[xX×\*]\s*高\s*(\d{2,4}(?:\.\d+)?)", text)
+        if m:
+            _add(params, "技术参数", "尺寸", f"{m.group(1)}×{m.group(2)}×{m.group(3)}", "mm",
+                 f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    if not _has("重量"):
+        m = re.search(r"(?:净重|重量)\s*[（(]\s*(?:kg|KG|公斤)?\s*[）)]\s*[:：]?\s*(\d+(?:\.\d+)?)", text)
+        if m:
+            _add(params, "技术参数", "重量", m.group(1), "kg", f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    if not _has("扇叶数量"):
+        m = re.search(r"(?:扇叶片数|扇叶数量|叶片数|扇叶数)\s*(?:[（(]\s*片?\s*[）)])?\s*[:：]?\s*(\d{1,2})", text)
+        if m:
+            _add(params, "技术参数", "扇叶数量", m.group(1), "片", f"原文摘录：{_snippet(text, m.start(), m.end())}")
+
+    if not _has("风速档位"):
+        m = re.search(r"(?:档位|风速档位)\s*[（(]\s*档?\s*[）)]\s*[:：]?\s*(\d{1,2})", text)
+        if m:
+            _add(params, "产品功能", "风速档位", f"{m.group(1)}档", "", f"原文摘录：{_snippet(text, m.start(), m.end())}")
 
     return {"product": product, "params": params}
