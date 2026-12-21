@@ -65,17 +65,19 @@ services:
 
   # ---- Milvus standalone 依赖：etcd + minio ----
   etcd:
+    # 注意：milvusdb/etcd 是 Bitnami 封装，只能用环境变量配置，不能传 etcd 命令行参数
     image: milvusdb/etcd:3.5.14-r2
     container_name: geo-milvus-etcd
     restart: unless-stopped
     environment:
+      - ALLOW_NONE_AUTHENTICATION=yes
+      - ETCD_ADVERTISE_CLIENT_URLS=http://etcd:2379
       - ETCD_AUTO_COMPACTION_MODE=revision
       - ETCD_AUTO_COMPACTION_RETENTION=1000
       - ETCD_QUOTA_BACKEND_BYTES=4294967296
       - ETCD_SNAPSHOT_COUNT=50000
-    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
     volumes:
-      - etcd_data:/etcd
+      - etcd_data:/bitnami/etcd/data
     mem_limit: 256m
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
