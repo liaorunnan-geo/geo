@@ -15,3 +15,10 @@ desktop.ini
 # 机密：密码/密钥仅存本机，绝不上传
 .secrets/
 .env
+
+# 本地测试产物
+test_geo.db
+test_uploads/
+test_spec.xlsx
+uploads/
+geo_dev.db

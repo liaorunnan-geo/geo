@@ -10,8 +10,19 @@ services:
     ports:
       - "16688:8000"
     environment:
-      - APP_VERSION=0.1.0
+      - APP_VERSION=0.2.0
+      - DATABASE_URL=postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - UPLOADS_DIR=/srv/uploads
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_MODEL=${LLM_MODEL:-}
+    volumes:
+      - geo_uploads:/srv/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
+    mem_limit: 768m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 30s
@@ -140,6 +151,7 @@ volumes:
   etcd_data:
   minio_data:
   milvus_data:
+  geo_uploads:
 
 networks:
   geo-net:

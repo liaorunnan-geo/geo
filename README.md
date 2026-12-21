@@ -35,8 +35,14 @@ geo/
 ## 基础设施
 
 - [x] 腾讯云服务器接入（119.29.166.205，详见 `docs/server.md`）
-- [x] 对外服务上线：http://119.29.166.205:16688 （docker compose 部署，FastAPI 门户/健康检查）
+- [x] 对外服务上线：http://119.29.166.205:16688 （docker compose 部署，FastAPI）
 - [x] CI/CD：push 到 main 自动同步服务器并重建服务（`.github/workflows/deploy.yml`）
+- [x] 数据库三件套：PostgreSQL 16 / Neo4j 5.26 / Milvus 2.5.4（均 127.0.0.1，SSH 隧道访问）
+
+## 系统模块
+
+- [x] **模块一：商品信息采集与商品知识库** → http://119.29.166.205:16688 （前后端 + 采集 Agent + PG 入库 + 人工核验；设计见 `docs/module1-product-kb.md`）
+- [ ] 模块二：用户问题挖掘（待启动）
 
 ## 兄弟项目
 

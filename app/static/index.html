@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GEO 商品知识库 · 商品信息采集与知识库管理</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">G</div>
+      <div>
+        <div class="brand-name">GEO 知识库</div>
+        <div class="brand-sub">模块一 · 商品信息采集</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <a href="#/products" data-nav="products" class="nav-item">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M2 2h5v5H2V2zm7 0h5v5H9V2zM2 9h5v5H2V9zm7 0h5v5H9V9z"/></svg>
+        商品知识库
+      </a>
+      <a href="#/jobs" data-nav="jobs" class="nav-item">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 1a7 7 0 100 14A7 7 0 008 1zm.75 3.5v3.44l2.53 1.52-.75 1.24-3.28-1.98V4.5h1.5z"/></svg>
+        采集任务
+      </a>
+    </nav>
+    <div class="side-flow">
+      <div class="side-flow-title">数据流程</div>
+      <ol>
+        <li>输入：链接 / 文本 / PDF / Excel / 图片</li>
+        <li>采集 Agent 提取</li>
+        <li>参数清洗与标准化</li>
+        <li>数据核验与人工审核</li>
+        <li>商品知识库入库</li>
+      </ol>
+    </div>
+    <div class="side-foot">每条参数保留数据来源与测试条件 · 不编造</div>
+  </aside>
+  <main id="app" class="main"></main>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
