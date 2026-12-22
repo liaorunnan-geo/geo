@@ -28,7 +28,8 @@
         init.body = JSON.stringify(opts.body);
       }
     }
-    const res = await fetch(path.charAt(0) === '/' && path.indexOf('/api') !== 0 ? path : API + path, init);
+    const url = path.indexOf('/api') === 0 ? path : API + path;
+    const res = await fetch(url, init);
     let data = null;
     try { data = await res.json(); } catch (e) { /* ignore */ }
     if (!res.ok) {
