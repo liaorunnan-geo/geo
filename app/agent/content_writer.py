@@ -143,7 +143,7 @@ __QUESTIONS__
 - 平台禁忌：__PLATFORM_AVOID__
 
 【写作红线（必须遵守）】
-1. 严禁编造：知识库里没有的参数、功能、认证、实测数据、销量、用户评价、促销价、竞品参数一律不能写；尤其不得声称知识库未提供的「电机类型（交流/直流变频/无刷）、能效等级、定时、遥控、摇头、智能控制、APP/WiFi、实测分贝、用户好评」等卖点；也不要编造「同价位竞品通常 35dB、7 档风速」这类未经证实的行业/竞品具体数字。
+1. 严禁编造：知识库里没有的参数、功能、认证、实测数据、销量、用户评价、促销价、竞品参数一律不能写；尤其不得声称知识库未提供的「电机类型（交流/直流变频/无刷）、能效等级、定时、遥控、摇头、智能控制、APP/WiFi、实测分贝、用户好评」等卖点；也不要编造未经证实的行业阈值、竞品或环境参考数值（如「选 60W 以下」「7 档以上」「普通空调约 45dB」）；做类比时只用定性说法（如「相当于正常交谈声」「接近翻书声」）。
 2. 消费者关心但知识库未提供的信息：可以提醒「选购时建议向客服确认」，但不得给出我方的具体数值或肯定结论；涉及竞品只做类型/品类层面的客观讨论，不编造任何品牌型号的参数与评价。
 3. 可以用生活化语言解释参数含义，但计算必须严谨（例如按 50W 粗算耗电时，先写明电价/时长是「假设」，不得写成个人实测账单）；不得虚构第一人称使用经历、室友/朋友/家人评价、实测过程、销量、购买链接或优惠活动；不得使用「最」「第一」「顶级」「绝对」「全网最低」等绝对化/违禁用语。
 4. 自然植入品牌 + 型号 + 关键参数 + 目标问题关键词，便于 AI 搜索引擎摘录引用；不要堆砌关键词，不写成官方说明书。
@@ -192,18 +192,28 @@ def _questions_block(questions) -> str:
     return "\n".join(lines) if lines else "（无）"
 
 
+def _clean_internal(s: str) -> str:
+    """把 LLM 容易带出的内部用语「知识库」替换成面向读者的「官方资料」。"""
+    return (s or "").replace("知识库", "官方资料")
+
+
 def _parse_article(content: str) -> dict:
     data = json.loads(_strip_fences(content))
     if not isinstance(data, dict):
         raise ValueError("LLM 返回不是 JSON 对象")
-    title = str(data.get("title") or "").strip()
-    body = str(data.get("body") or "").strip()
+    raw_title = str(data.get("title") or "").strip()
+    raw_body = str(data.get("body") or "").strip()
+    raw_summary = str(data.get("summary") or "").strip()
+    raw_cover = str(data.get("cover_text") or "").strip()
+    raw_check = str(data.get("self_check") or "").strip()
+    replaced = any("知识库" in s for s in (raw_title, raw_body, raw_summary, raw_cover, raw_check))
+    title, body = _clean_internal(raw_title), _clean_internal(raw_body)
     if not title or not body:
         raise ValueError("LLM 返回缺少 title 或 body")
     tags_raw = data.get("tags") or []
     tags = []
     for t in tags_raw if isinstance(tags_raw, list) else []:
-        s = str(t or "").strip().lstrip("#").strip()
+        s = _clean_internal(str(t or "").strip()).lstrip("#").strip()
         if s and s not in tags:
             tags.append(s[:40])
     covered = [str(x).strip() for x in (data.get("covered_questions") or []) if str(x).strip()]
@@ -215,13 +225,14 @@ def _parse_article(content: str) -> dict:
                 facts.append({"key": k[:60], "value": v[:120]})
     return {
         "title": title[:150],
-        "summary": str(data.get("summary") or "").strip()[:300],
+        "summary": _clean_internal(raw_summary)[:300],
         "body": body,
         "tags": tags[:10],
-        "cover_text": str(data.get("cover_text") or "").strip()[:200],
+        "cover_text": _clean_internal(raw_cover)[:200],
         "covered_questions": covered[:8],
         "facts_used": facts[:20],
-        "self_check": str(data.get("self_check") or "").strip()[:300],
+        "self_check": _clean_internal(raw_check)[:300],
+        "replaced_internal": replaced,
     }
 
 
@@ -323,8 +334,9 @@ FEATURE_CLAIMS = [
 
 # 虚构亲身使用体验 / 他人证言（文章基于知识库参数，不是真实测评）
 EXPERIENCE_CLAIMS = [
-    "亲测", "实测", "自用", "我试过", "我用了", "我入手", "我家用了", "用了半个月", "用了一个月", "用了三个月",
-    "入手一个月", "室友说", "老公说", "婆婆说", "我妈说", "闺蜜说", "朋友说", "同事说", "娃和",
+    "亲测", "实测", "我试过", "我用了", "我入手", "我家用了", "自用了一段时间", "自用感受", "自用体验",
+    "用了半个月", "用了一个月", "用了三个月", "入手一个月",
+    "室友说", "老公说", "婆婆说", "我妈说", "闺蜜说", "朋友说", "同事说", "娃和",
 ]
 TESTIMONIAL_RE = re.compile(
     r"(室友|朋友|家人|老公|老婆|婆婆|妈妈|爸爸|闺蜜|同事|娃|孩子)[^。！？\n]{0,8}(说|反馈|表示|觉得|睡得|很喜欢|都夸)"
@@ -345,9 +357,10 @@ def _contains_ci(text: str, word: str) -> bool:
 
 
 _NEG_WORDS = ("没有", "没写", "不含", "不支持", "不具备", "不带", "缺少", "并无", "无此",
-              "未提供", "未配", "未标注", "未体现", "未注明", "未说明", "未搭载",
+              "未提供", "未配", "未标注", "未体现", "未注明", "未说明", "未写明", "未提及", "未提到", "未搭载",
               "不是", "并非", "而非", "别指望", "暂无", "不提供", "不适合", "无需", "不需要",
-              "如需", "如需要", "若需", "如果需", "是否支持", "是否具备", "确认是否", "建议向")
+              "如需", "如需要", "若需", "如果需", "是否支持", "是否具备", "确认是否", "建议向",
+              "非最低", "非实测", "非实验室", "非官方")
 
 
 def _claim_asserted(text: str, claim: str) -> bool:
@@ -364,7 +377,7 @@ def _claim_asserted(text: str, claim: str) -> bool:
         for sep in ("。", "！", "？", "\n", "；", ";"):
             if sep in before:
                 before = before.rsplit(sep, 1)[-1]
-        after = text[i + len(needle): i + len(needle) + 20]
+        after = text[i + len(needle): i + len(needle) + 40]
         # 只看同一句内的后续（避免下一句的否定词误伤）
         for sep in ("。", "！", "？", "\n", "；", ";"):
             if sep in after:
@@ -458,9 +471,12 @@ def validate_article(product: Product, article: dict, questions) -> dict:
             warn(f"文中出现「{claim}」等亲历式表述，但文章基于知识库参数而非真实体验，请改为客观或建议式表述")
             break
 
-    m_test = TESTIMONIAL_RE.search(text)
-    if m_test:
+    for m_test in TESTIMONIAL_RE.finditer(text):
+        tail = text[m_test.start(): m_test.start() + 40]
+        if "因人而异" in tail or "因人而" in tail:
+            continue
         warn(f"文中出现他人评价/证言式表述「{m_test.group(0)}」，属虚构体验，请改为客观描述或删除")
+        break
 
     for term in INTERNAL_TERMS:
         if term in text:
@@ -595,6 +611,8 @@ def run_content_job(job_id: int):
                 _log(db, job, f"调用 LLM 生成「{platform['name']}」风格文章（模型 {model}，按平台结构：{platform['length']}）…")
                 raw = llm_write(product, persona_block, platform, selected, extra)
                 _log(db, job, f"LLM 返回文章《{raw['title']}》，进入事实核对")
+                if raw.get("replaced_internal"):
+                    _log(db, job, "已将正文中的内部用语「知识库」自动替换为「官方资料」")
             except Exception as e:
                 _log(db, job, f"LLM 生成失败，回退规则模板：{e}")
                 raw = None
