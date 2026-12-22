@@ -12,9 +12,16 @@ desktop.ini
 *.bak
 ~$*
 
-# 凭据：按所有者 2026-12-22 决定，.secrets/ 明文入库（私有仓库，规则见 AGENTS.md 规则5）
-# 仅本地临时文件仍忽略
+# 凭据（2026-12-23 起）：统一迁至机密仓库 liaorunnan/medical-secrets/geo/，业务仓库严禁存放
+.secrets/
 .env
+.env.*
+!.env.example
+
+# Python / 工具缓存
+__pycache__/
+*.pyc
+.pytest_cache/
 
 # 本地测试产物
 test_geo.db

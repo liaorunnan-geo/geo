@@ -6,9 +6,10 @@
     python tools/geo_ssh.py --upload 本地路径 远程路径
     python tools/geo_ssh.py --download 远程路径 本地路径
 
-凭据读取顺序（均不进 git）：
-    1. .secrets/deploy_key  （SSH 私钥，存在则优先用密钥登录）
-    2. .secrets/server.json （host/port/user/password）
+凭据读取自统一机密仓库（业务仓库禁止存放凭据，见 AGENTS.md 规则5）：
+    默认目录：<业务仓库上一级>/medical-secrets/geo/（可用环境变量 GEO_SECRETS_DIR 覆盖）
+    1. deploy_key   （SSH 私钥，存在则优先用密钥登录）
+    2. server.json  （host/port/user/password）
 """
 import json
 import os
@@ -17,11 +18,23 @@ import sys
 import paramiko
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SECRETS = os.path.join(ROOT, ".secrets")
+
+
+def secrets_dir() -> str:
+    env = (os.getenv("GEO_SECRETS_DIR") or "").strip()
+    if env:
+        return env
+    return os.path.join(os.path.dirname(ROOT), "medical-secrets", "geo")
 
 
 def load_config():
-    with open(os.path.join(SECRETS, "server.json"), "r", encoding="utf-8") as f:
+    path = os.path.join(secrets_dir(), "server.json")
+    if not os.path.isfile(path):
+        raise SystemExit(
+            f"未找到统一机密仓库凭据：{path}。请把 liaorunnan/medical-secrets 克隆到业务仓库上一级，"
+            "或用环境变量 GEO_SECRETS_DIR 指向 geo/ 子目录"
+        )
+    with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -29,7 +42,7 @@ def connect():
     cfg = load_config()
     cli = paramiko.SSHClient()
     cli.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    key_path = os.path.join(SECRETS, "deploy_key")
+    key_path = os.path.join(secrets_dir(), "deploy_key")
     kwargs = dict(
         hostname=cfg["host"],
         port=cfg.get("port", 22),

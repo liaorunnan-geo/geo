@@ -77,12 +77,11 @@
 
 ## 7. 大模型配置（可选）
 
-服务器 `/home/ubuntu/geo/.env`（内容同仓库 `.secrets/geo.env`，随私有仓库入库）：
-```
-LLM_API_KEY=          # 为空 = 走内置规则提取器；填上 = LLM 抽取 + 图片多模态识别
-LLM_BASE_URL=https://api.deepseek.com/v1
-LLM_MODEL=deepseek-chat
-```
+服务器 `/home/ubuntu/geo/.env`（完整变量见统一机密仓库 `liaorunnan/medical-secrets` → `geo/geo.env`；业务仓库只保留不含真实值的 `.env.example`）：
+
+- `LLM_API_KEY`：为空 = 走内置规则提取器；填上 = LLM 抽取 + 图片多模态识别
+- `LLM_BASE_URL` / `LLM_MODEL`：OpenAI 兼容接口地址与模型名（示例见 `.env.example`）
+
 注意：图片识别需要多模态模型（LLM_MODEL 相应切换）。
 
 ## 8. 部署

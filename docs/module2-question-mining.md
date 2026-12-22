@@ -63,13 +63,11 @@
 - 侧栏新增 **「用户问题库」**（`#/questions`）：统计卡（问题总数 / 重点问题 / 覆盖意图 n/7 / 涉及商品）+ 意图筛选 + 仅看重点 + 重点问题置顶高亮
 - **商品详情页**新增「用户问题挖掘」卡片：`AI 挖掘问题` 按钮（实时任务日志）、共 N 个 · 重点 K 个、★ 重点问题区、其他候选、每条可勾选「重点」/编辑/删除、「手动添加」、清空
 
-## 6. LLM 配置（服务器 `.env`，随 `.secrets/geo.env` 入库）
+## 6. LLM 配置（服务器 `.env`；凭据在统一机密仓库 `liaorunnan/medical-secrets` → `geo/geo.env`，禁止写入本仓库）
 
-```
-LLM_API_KEY=sk-****           # 阿里云百炼（复用所有者现有 key）
-LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-LLM_MODEL=qwen-plus
-```
+- `LLM_API_KEY`：阿里云百炼兼容模式 Key（复用所有者现有 key；真实值只在统一机密仓库 `geo/geo.env`）
+- `LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`
+- `LLM_MODEL=qwen-plus`
 - 该配置同时激活模块一的 LLM 参数抽取路径（重跑采集时走 LLM；规则兜底仍在）
 - 图片多模态识别需换成多模态模型（如 qwen-vl-plus）后再验证
 

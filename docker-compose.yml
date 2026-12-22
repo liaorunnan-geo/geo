@@ -1,6 +1,6 @@
 # GEO 项目服务编排：门户 + PostgreSQL + Neo4j + Milvus(standalone)
 # 数据库一律绑定 127.0.0.1（仅本机/SSH 隧道访问），只有 geo-web 对外（16688）
-# 密码经 .env 注入（.env 只存在于服务器与本机 .secrets/，不进 git）
+# 密码经 .env 注入；真实值只在服务器 /home/ubuntu/geo/.env 与统一机密仓库 liaorunnan/medical-secrets → geo/，不进本仓库
 
 services:
   geo-web:
@@ -55,7 +55,7 @@ services:
     image: neo4j:5.26-community
     container_name: geo-neo4j
     restart: unless-stopped
-    env_file: [.env]  # NEO4J_AUTH=neo4j/<password>
+    env_file: [.env]  # 由 .env 提供 Neo4j 认证（neo4j/<password>）及生产变量
     environment:
       NEO4J_server_memory_heap_initial__size: 384m
       NEO4J_server_memory_heap_max__size: 384m

@@ -2,7 +2,7 @@
 """把 CI/CD 部署所需的 Secrets 写入 GitHub 仓库 liaorunnan/geo。
 
 - Token 来自本机 git credential（GitHub 凭据管理器），不打印、不落盘。
-- 私钥读取 .secrets/deploy_key，只传输，不打印。
+- 私钥读取统一机密仓库 geo/deploy_key（默认 <业务仓库上一级>/medical-secrets/geo/，可用 GEO_SECRETS_DIR 覆盖），只传输，不打印。
 - 仅输出每个 secret 的 HTTP 状态码。
 """
 import base64
@@ -17,6 +17,14 @@ from nacl import encoding, public
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = "liaorunnan/geo"
 API = f"https://api.github.com/repos/{REPO}"
+
+
+def secrets_dir() -> str:
+    """统一机密仓库中的本项目子目录（业务仓库禁止存放凭据）。"""
+    env = (os.getenv("GEO_SECRETS_DIR") or "").strip()
+    if env:
+        return env
+    return os.path.join(os.path.dirname(ROOT), "medical-secrets", "geo")
 
 
 def get_github_token():
@@ -57,7 +65,7 @@ def main():
     pk = json.loads(body)
     sealed = public.SealedBox(public.PublicKey(pk["key"].encode(), encoding.Base64Encoder))
 
-    with open(os.path.join(ROOT, ".secrets", "deploy_key"), "r", encoding="utf-8") as f:
+    with open(os.path.join(secrets_dir(), "deploy_key"), "r", encoding="utf-8") as f:
         ssh_key = f.read()
 
     secrets = {

@@ -11,6 +11,7 @@ geo/
 ├── README.md            ← 你在这里：项目总览与使用说明
 ├── PITFALLS.md          ← 坑与经验总结
 ├── RESOURCES.md         ← 资料与常用链接
+├── .env.example         ← 环境变量占位（不含真实值，真实凭据在统一机密仓库）
 ├── docs/                ← 调研、策略、实验设计文档
 └── records/
     ├── TEMPLATE.md      ← 工作记录模板
@@ -24,6 +25,13 @@ geo/
 3. **踩坑时** → 当场记入 `PITFALLS.md`（现象 → 原因 → 解决 → 预防）
 4. **复盘时** → 在记录末尾写"下一步决策"
 5. **AI 协作者** → 任何智能体参与前，必须先读 `AGENTS.md`
+
+## 机密与统一机密仓库（2026-12-23 起）
+
+- 统一机密仓库（所有项目共用）：`liaorunnan/medical-secrets` → 本项目子目录 **`geo/`**（`server.json`、`db.json`、`geo.env`、`deploy_key`、`deploy_key.pub`、`reference/`）
+- 本业务仓库**不含任何真实凭据**：`.env`、`.secrets/` 已加入 `.gitignore`，相关 Git 历史已清理；仓库内只保留不含真实值的 `.env.example`
+- 服务器生产环境变量 `/home/ubuntu/geo/.env`（权限 600，由服务器持有，CI rsync 不覆盖）；CI/CD 凭据使用 GitHub Actions Secrets（`GEO_SERVER_HOST` / `GEO_SERVER_USER` / `GEO_SERVER_SSH_KEY`）
+- **禁止回传**：严禁把统一机密仓库中的文件或真实值写回本仓库（代码/文档/日志/分支/tag/issue）；详见 `AGENTS.md` 规则5 与 `docs/server.md`
 
 ## 当前状态
 

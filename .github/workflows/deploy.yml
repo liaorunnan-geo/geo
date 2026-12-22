@@ -1,3 +1,6 @@
+# 仅同步业务代码；统一机密仓库（liaorunnan/medical-secrets）不参与 CI（不检出/不同步）。
+# 部署凭据来自 GitHub Actions Secrets：GEO_SERVER_HOST / GEO_SERVER_USER / GEO_SERVER_SSH_KEY。
+# 服务器端 /home/ubuntu/geo/.env（600）由服务器持有；rsync 排除 .env，不覆盖/删除。
 name: 部署到腾讯云服务器
 
 on:
