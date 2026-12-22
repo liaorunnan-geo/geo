@@ -141,5 +141,11 @@
 - **解决**：`cover_maker` 封面规格里写明 smzdm 校验两项；plan 第 7 步 `upload_cover` 提示正文配图复用；`claim`/`result` 放开 `draft_saved` 支持续发；SKILL.md 写清 smzdm 发布清单（封面→正文图→话题→发布→个人中心取链接）
 - **预防**：每个平台的「发布前表单校验」要在实测中逐项走完并写进剧本（不只封面）；草稿是中间态，任务状态机必须支持从 draft_saved 继续到 published
 
+### G-024 统一机密仓库历史清理：git filter-repo 会移除 origin/清空 reflog，强推必须带旧 SHA 校验；共享机密仓库有并发写入 `[亲历 2026-12-23]`
+- **现象**：对 `liaorunnan/geo` 执行 `git filter-repo --invert-paths --path .secrets/... --replace-text ...` 后 `git remote -v` 为空（提示 Removing 'origin' remote），分支也无 upstream；同时 `D:/Code/项目/medical-secrets` 被 llm-rl / llm-post-training 等项目并发提交（README、新子目录、甚至误删其他目录被并发恢复）
+- **原因**：filter-repo 设计上要求重新配置远端以防误推；reflog/旧对象被清理。统一机密仓库是多项目共享目录，多个会话可能同时修改工作区与 README
+- **解决**：重写后 `git remote add origin …`、`git fetch` + `set-upstream`，推送用 `git push --force-with-lease=refs/heads/main:<旧远端SHA> origin main`（本次旧值 `bdcc979…` → 新 `bd54a6d…`）；共享仓库只 `git add geo/ README.md` 精确路径、绝不 `git add -A`/`git checkout -- .`，README 用锚点插入并核对 diff
+- **预防**：清理历史前先 `git clone --mirror` 做仓库外备份（成功后连同替换表达式文件一起删除，避免另存机密）；推送前记录 `git ls-remote origin` 旧 SHA；清理后从远端全新镜像克隆复扫 0 命中；文档中不要把凭据写成 `KEY=value` / URI 口令形式，占位词也会干扰扫描
+
 ---
 *持续更新。每次踩坑当场记录。*
