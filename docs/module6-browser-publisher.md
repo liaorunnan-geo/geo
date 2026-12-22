@@ -1,0 +1,134 @@
+# 模块六：发布中心 + 浏览器发布子Agent
+
+> 审核通过的文章 → **发布主 Agent** 编排（发布前检查 → 发布包组装 → 浏览器发布子Agent 选平台技能并生成浏览器操作计划）
+> → **浏览器发布子Agent**（WorkBuddy 浏览器技能 + 本机 Chrome 登录态）执行发布 / 存草稿 → **人工确认公开发布** → 发布结果回填子Agent 落库。
+> 入口：http://119.29.166.205:16688/#/publish （v0.5.0）
+
+## 1. 发布流水线（发布主 Agent 编排）
+
+```
+                      GEO 发布主 Agent（publish_orchestrator）
+                   只编排：调度 4 个子 Agent、记录技能选择、组装发布包与浏览器计划
+                                        │
+   ┌───────────────────┬────────────────┴──────────────────┬────────────────────┐
+   ▼                   ▼                                   ▼                    ▼
+发布前检查子Agent    发布包组装子Agent              浏览器发布子Agent        发布结果回填子Agent
+   │                   │                                   │                    │
+   │ 检索技能库         │ 检索技能库                         │ 检索技能库（8 候选） │ 检索技能库
+   ▼                   ▼                                   ▼                    ▼
+发布前检查          发布包组装                    小红书 / 知乎 / 今日头条 /    发布结果回填
+（审核/长度/风险/   （平台版标题（超长截短）/      抖音 / 什么值得买 / B站 /
+ 合规/平台/标签）    摘要/正文/标签/封面建议）     公众号 / 存草稿兜底
+                                                   │
+                                                   ▼ 生成 11 步操作计划（plan）
+                                    ┌──────────────────────────────────────────┐
+                                    │ 本机 Chrome：geo-browser-publisher 技能 │
+                                    │ （基于 workbuddy-browser-use 浏览器技能）│
+                                    │ 打开创作页 → 确认登录 → 填标题/正文/标签 │
+                                    │ → 预览核对 → ★人工确认★ → 发布 → 验证   │
+                                    └──────────────────────────────────────────┘
+                                                   │
+                                                   ▼
+                             回填 POST /result（published / draft_saved / failed）
+```
+
+- 服务端代码：`app/agent/publish_orchestrator.py`（`PUBLISH_PLAYBOOKS`、`run_preflight`、`build_package`、`generate_plan`、`prepare_publication`、`record_result`）
+- 技能库：`app/agent/skills.py` 新增 `PUBLISH_ORCHESTRATOR`、`PUBLISH_AGENTS`（4 个）、`PUBLISH_SKILLS`（11 个），总计 **34 个技能**（生成 23 + 发布 11）
+- 浏览器发布子Agent 候选 8 个技能：7 个平台浏览器技能 + `浏览器存草稿兜底`
+
+## 2. 数据模型 `content_publications`
+
+| 字段 | 说明 |
+|---|---|
+| article_id | 关联文章（审核通过才允许建任务） |
+| platform / platform_label / account | 目标平台 key、平台名、账号备注 |
+| status | `queued` 待发布 / `processing` 发布中 / `published` 已发布 / `draft_saved` 已存草稿 / `failed` 失败 / `canceled` 已取消 |
+| skill_id / skill_name | 选中的浏览器发布技能 |
+| preflight_json | 发布前检查 `{checks[{id,item,status,detail}], warnings, passed, summary}` |
+| plan_json | 浏览器操作计划（11 步：打开创作页→登录态→发布类型→标题→正文→标签→封面→预览→提交(人工确认)→验证→回填） |
+| meta_json | 发布包 `package`、`orchestration`（发布主 Agent 编排记录）、`platform_meta`（入口 URL/频道/草稿能力）、`browser_execution`、`result_report` |
+| url / post_id / result_note / evidence_json | 发布结果链接、作品 ID、备注、证据列表 |
+| worker / claimed_at / finished_at | 浏览器发布子Agent 标识与时间 |
+
+## 3. 状态机与大原则
+
+- **只有 `approved`（人工审核通过）的文章可以创建发布任务**；待审核/驳回 400。
+- 发布任务按 `article + platform` 防重：同平台已有 `queued/processing/published` 任务时 400；失败/取消后可重新发布。
+- **已审核/已驳回文章修改内容** → 文章自动回 `pending_review`，同时把该文章 `queued` 发布任务自动置 `canceled`（避免浏览器子Agent 发出旧稿）。
+- 浏览器发布子Agent 必须：`queued → claim → processing`，执行后回调 `/result`；`published/draft_saved` 需有 `url` 或 `note`，`failed` 必填原因。
+- **对外公开发布前必须由用户明确确认**（浏览器技能安全红线 + 计划第 9 步 `confirm_required: true`）：未确认只能保存草稿（`draft_saved`）或停止；微信公众号默认先存草稿，群发需管理员确认。
+- 登录/验证码/风控：浏览器子Agent 必须暂停并请用户本人在 Chrome 完成登录，不得代填验证码或绕过登录。
+
+## 4. API
+
+| 方法/路径 | 说明 |
+|---|---|
+| `POST /api/content/articles/{aid}/publish` `{platform?, account?}` | 创建发布任务（发布主 Agent 同步完成预检/组包/选浏览器技能/生成计划）；`platform` 留空=文章原平台 |
+| `GET  /api/publish/tasks?status=&platform=&article_id=` | 发布任务列表（含 package/plan/preflight/orchestration） |
+| `GET  /api/publish/tasks/{id}` | 单个任务（浏览器子Agent 读取发布包与计划） |
+| `POST /api/publish/tasks/{id}/claim` `{worker}` | 浏览器发布子Agent 领取：`queued → processing` |
+| `POST /api/publish/tasks/{id}/result` `{status, url?, post_id?, note?, worker?, evidence?}` | 回填：`published / draft_saved / failed`；由发布结果回填子Agent记录并追加编排第 4 步 |
+| `POST /api/publish/tasks/{id}/cancel` | 取消 `queued` 任务 → `canceled` |
+| `GET  /api/publish/summary` | 各状态计数 |
+| `GET  /api/content/skills` | 含 `publish_orchestrator`、`publish_agents`、全部 34 个技能 |
+
+## 5. 平台发布剧本（`PUBLISH_PLAYBOOKS`）
+
+| 平台 | 浏览器技能 | 创作入口 | 频道 | 标题上限 | 正文上限 | 备注 |
+|---|---|---|---|---|---|---|
+| 小红书 | publish_browser_xiaohongshu | https://creator.xiaohongshu.com/publish/publish?source=official | 上传图文/写笔记 | 20 字 | 1000 字 | 话题标签；标题超长自动截短 |
+| 知乎 | publish_browser_zhihu | https://zhuanlan.zhihu.com/write | 写文章（专栏） | 100 字 | 无硬性 | 发布设置加 3~5 话题 |
+| 今日头条 | publish_browser_toutiao | https://mp.toutiao.com/profile_v4/graphic/publish | 图文 | 30 字 | 无硬性 | 标题 5~30 字，封面可选 |
+| 抖音 | publish_browser_douyin | https://creator.douyin.com/creator-micro/content/upload | 发布图文/视频 | 30 字 | 1000 字 | 描述追加 #话题 |
+| 什么值得买 | publish_browser_smzdm | https://post.smzdm.com/ | 好文/写文章 | 50 字 | 无硬性 | 提交后可能进入平台审核（note 注明审核中） |
+| B站 | publish_browser_bilibili | https://member.bilibili.com/platform/home | 专栏文章 | 40 字 | 无硬性 | 创作中心→专栏/文章投稿 |
+| 微信公众号 | publish_browser_wechat | https://mp.weixin.qq.com/ | 图文消息 | 64 字 | 无硬性 | 必须封面；默认先存草稿，群发需管理员确认 |
+| （兜底） | publish_browser_draft_fallback | — | 存草稿 | — | — | 无法直接发布/未确认/暂无权限时存草稿并回报 `draft_saved` |
+
+发布前检查（8 项）：人工审核记录、标题长度、正文长度、未处理编造风险提醒、合规提醒、文章原平台 vs 目标平台（不一致 warn）、标签、草稿能力/账号备注。预检 warn 不阻止创建任务（文章已由人审核通过），会在前端和浏览器子Agent 计划里提示人工确认。
+
+## 6. 浏览器发布子Agent（`skills/geo-browser-publisher/SKILL.md`）
+
+- 已写入仓库 `skills/geo-browser-publisher/SKILL.md`，并安装到用户技能目录 `~/.workbuddy/skills/geo-browser-publisher/SKILL.md`（WorkBuddy 中可当子Agent 指令/技能调用）。
+- 设计：**使用 `workbuddy-browser-use` 浏览器技能**（`mcp__browser__*` 工具、本机 Chrome 复用登录态），按任务返回的 `package / skill / plan` 执行：
+  1. `GET /api/publish/tasks?status=queued` → `claim` 领取指定任务
+  2. 只读发布包内容，不改写事实参数；按 plan 在实际页面用 DOM 优先方式操作（标题/正文/标签/封面/预览）
+  3. 登录失效 → 暂停等用户登录（不代填验证码、不绕过风控）
+  4. 点「发布」前向用户展示平台/账号/标题/摘要/预检剩余项，取得明确确认；未确认存草稿
+  5. 验证成功页/作品管理 → `POST /result` 回填 `status/url/post_id/note/evidence/worker`
+- 前端 `#/publish` 每个待发布任务有「复制给浏览器子Agent」按钮：复制带任务 ID + API + 技能名 + 路口 URL 的完整执行指令，可直接交给 WorkBuddy 子Agent。
+
+## 7. 前端「发布中心」（`#/publish`）
+
+- 统计卡：发布任务总数 / 待发布 / 发布中 / 已发布 / 已存草稿 / 发布失败
+- 发布主 Agent 工作流条：`① 发布前检查 → ② 发布包组装 → ③ 浏览器发布子Agent（选平台技能） → ④ 人工确认发布 → ⑤ 结果回填`
+- 「可发布文章（人工审核通过）」列表：审核通过的文章，按钮「生成发布任务」→ 弹窗选平台（默认文章原平台）/账号备注 → 创建任务
+- 「发布任务队列」：平台徽章、状态、浏览器技能、发布前检查摘要、复制发布包、复制给浏览器子Agent（queued）、取消（queued）、重新发布（failed/canceled）；展开可见：发布前检查清单、发布包（平台版标题/正文/标签/封面建议）、11 步浏览器操作计划（第 9 步高亮「需人工确认」）、发布主 Agent 编排链路（4 步）、发布证据/回填
+- 内容生产页：审核通过的文章卡片新增「去发布」按钮 → 跳 `#/publish`；首页统计卡新增「发布（已发布/任务）」
+
+## 8. 实测记录（2026-12-22/23）
+
+**本地联调（sqlite + 真实 qwen-plus）**
+- 生成文章 → 待审核发布：`POST /publish` 400「仅人工审核通过…」；人工审核通过 → 创建小红书任务 201：预检 8/8 通过、发布包（标题 15 字/正文 465 字/标签 8 个/封面建议）、浏览器技能 `publish_browser_xiaohongshu`、11 步计划、编排 3 步
+- 重复发布 → 400；claim → processing；result published 带 url/post_id/evidence → 状态 published，编排追加第 4 步（发布结果回填子Agent）
+- 跨平台（知乎）：预检 7/8（平台匹配 warn）；取消 queued → canceled；再建 → claim → failed 无 note 400 → 带 note → failed；失败后重新发布 → 新任务 201 queued
+- 已通过文章修改摘要 → 文章自动回 `pending_review`，其 queued 知乎任务自动 `canceled`；重开后再发布 400
+- 技能路由单测：4 个发布子Agent / 8 个浏览器候选全部命中预期；标题 22 字 → 小红书平台版 20 字截短；catalog 34 技能
+- 无头 Chrome 渲染 `#/publish` 通过（可发布列表 + queued 任务展开含计划/编排 + 历史任务）
+
+**生产部署（v0.5.0，119.29.166.205:16688）**
+- `content_publications` 表自动建好；`/api/publish/summary` 全 0；`/api/content/skills` 返回 `publish_orchestrator` + 4 个发布子Agent（浏览器发布子Agent 8 候选）+ 34 技能；`#/publish` 无审核通过文章时显示空态引导
+- 当前 5 篇文章仍为 `pending_review`（#1/#5/#7/#8/#9），0 篇 approved，发布任务 0 条——等待人工审核通过后生成发布任务
+- 浏览器登录态探测（本机 Chrome，2026-12-23 00:05）：小红书创作服务平台 / 知乎写文章 / 头条号 / 什么值得买社区 **均未登录**；四个对应标签页已留在用户 Chrome 中（tab 14~17），待用户登录后再执行发布
+
+## 9. 踩坑（已入 PITFALLS.md）
+
+- **G-019**：发布链路必须继续沿用人工审核闸门：仅 approved 可建发布任务；改稿自动取消待发布任务；发布前浏览器子Agent 再要一次用户确认；不要因为「点了发布」就直接对外发出。
+- **G-020**：浏览器发布不能靠死选择器/假登录：创作后台入口与 DOM 各平台差异大（且需要登录），`plan` 只作剧本（入口 URL/频道/步骤/限制），DOM 优先动态适配；未登录必须暂停等用户，不代填验证码。
+
+## 10. 下一步
+
+1. 用户在「内容生产」逐篇人工审核（通过/驳回调改）→ 审核通过后到「发布中心」生成发布任务
+2. 在本机 Chrome 登录目标平台（小红书 / 知乎 / 今日头条 / 什么值得买；其他平台同理），登录标签页已保留
+3. 触发「浏览器发布子Agent」（可复制页面上的「复制给浏览器子Agent」指令），按发布包在 Chrome 中填稿 → 用户确认 → 发布/存草稿 → 回填链接
+4. 发布后按模块三基线复测豆包 / DeepSeek / Kimi 中品牌型号提及变化
