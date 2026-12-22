@@ -48,15 +48,15 @@ def llm_configured() -> bool:
     return bool(os.getenv("LLM_API_KEY", "").strip())
 
 
-def _post_chat(messages, max_tokens: int = 2500) -> str:
+def _post_chat(messages, max_tokens: int = 2500, temperature: float = 0.1) -> str:
     base = (os.getenv("LLM_BASE_URL") or "https://api.deepseek.com/v1").rstrip("/")
     key = os.getenv("LLM_API_KEY", "").strip()
     model = (os.getenv("LLM_MODEL") or "deepseek-chat").strip()
     r = httpx.post(
         f"{base}/chat/completions",
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json={"model": model, "messages": messages, "temperature": 0.1, "max_tokens": max_tokens},
-        timeout=120,
+        json={"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens},
+        timeout=180,
     )
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]

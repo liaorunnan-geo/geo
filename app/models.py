@@ -31,6 +31,7 @@ class Product(Base):
     evidence = relationship("ProductEvidence", back_populates="product", cascade="all, delete-orphan")
     audits = relationship("AuditLog", back_populates="product", cascade="all, delete-orphan")
     questions = relationship("UserQuestion", back_populates="product", cascade="all, delete-orphan")
+    articles = relationship("ContentArticle", back_populates="product", cascade="all, delete-orphan")
 
 
 class ProductParam(Base):
@@ -134,3 +135,27 @@ class AiAnalysisRun(Base):
     analysis_json = Column(Text, default="{}")             # 完整解析 JSON
     source = Column(String(16), default="browser")         # 录入来源
     created_at = Column(DateTime, default=utcnow)
+
+
+class ContentArticle(Base):
+    """内容生产（模块四）：按人群匹配平台，基于商品知识库 + 用户问题生成平台风格文章。"""
+    __tablename__ = "content_articles"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    persona = Column(String(64), default="general")          # 人群 key 或 custom
+    persona_label = Column(String(128), default="")          # 人群展示名
+    platform = Column(String(64), default="xiaohongshu")     # 平台 key
+    platform_label = Column(String(64), default="")          # 平台展示名
+    title = Column(String(300), default="")
+    body = Column(Text, default="")                          # 平台风格正文
+    tags_json = Column(Text, default="[]")                   # 话题标签 / 关键词 [str]
+    summary = Column(Text, default="")                       # 摘要 / 导语 / 封面文案
+    meta_json = Column(Text, default="{}")                   # 选项、平台匹配理由、覆盖问题、事实核对、提醒
+    word_count = Column(Integer, default=0)
+    source = Column(String(16), default="llm")               # llm / rule
+    status = Column(String(32), default="draft")             # draft 草稿 / approved 已审
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    product = relationship("Product", back_populates="articles")

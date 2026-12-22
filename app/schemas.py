@@ -86,3 +86,19 @@ class AiRunCreate(BaseModel):
     answer: str
     citations: str = ""          # 每行一条：站点|标题|链接|备注（后两项可省）
     product_id: Optional[int] = None
+
+
+class ContentGenerateRequest(BaseModel):
+    persona: str = "general"
+    platform: str = ""           # 留空则由 Agent 按人群自动匹配
+    question_ids: Optional[list[int]] = None
+    extra: str = ""
+    custom_persona: str = ""
+
+
+class ContentUpdate(BaseModel):
+    title: Optional[str] = None
+    body: Optional[str] = None
+    tags: Optional[list[str]] = None
+    summary: Optional[str] = None
+    status: Optional[str] = None

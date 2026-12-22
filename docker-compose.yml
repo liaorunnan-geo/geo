@@ -10,7 +10,7 @@ services:
     ports:
       - "16688:8000"
     environment:
-      - APP_VERSION=0.2.0
+      - APP_VERSION=0.3.0
       - DATABASE_URL=postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       - UPLOADS_DIR=/srv/uploads
       - LLM_API_KEY=${LLM_API_KEY:-}

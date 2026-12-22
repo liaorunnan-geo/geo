@@ -13,9 +13,12 @@
   const STATUS_LABEL = { draft: '草稿', pending_review: '待审核', verified: '已入库', rejected: '已驳回' };
   const JOB_LABEL = { pending: '排队中', running: '采集中', success: '已完成', failed: '失败' };
   const AUDIT_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', reset: '退回草稿' };
-  const JOB_TYPE_LABEL = { question_mining: '问题挖掘', url: '商品链接', text: '文本', pdf: 'PDF', excel: 'Excel/CSV', image: '图片' };
+  const JOB_TYPE_LABEL = { question_mining: '问题挖掘', url: '商品链接', text: '文本', pdf: 'PDF', excel: 'Excel/CSV', image: '图片', content_writing: '内容生成' };
   const QQ_FILTER = { intent: '', keyOnly: false };
   const UNIT_HINT = { price: '元' };
+  /* 模块四：内容生产（跨页面保留工作台状态） */
+  const CONTENT_FILTER = { platform: '', persona: '' };
+  const CONTENT_FORM = { productId: '', persona: 'student', platform: '', extra: '', rec: null, questions: [], selected: {} };
 
   let META = null;
 
@@ -80,6 +83,7 @@
     else if (h.indexOf('jobs') === 0) ctx = { name: 'jobs' };
     else if (h.indexOf('questions') === 0) ctx = { name: 'questions' };
     else if (h.indexOf('ai-analysis') === 0) ctx = { name: 'ai-analysis' };
+    else if (h.indexOf('content') === 0) ctx = { name: 'content' };
     $$('.nav-item').forEach((a) =>
       a.classList.toggle('active', a.dataset.nav === (ctx.name === 'product' ? 'products' : ctx.name)));
     try {
@@ -87,6 +91,7 @@
       else if (ctx.name === 'jobs') await viewJobs();
       else if (ctx.name === 'questions') await viewQuestions();
       else if (ctx.name === 'ai-analysis') await viewAiAnalysis();
+      else if (ctx.name === 'content') await viewContent();
       else await viewProducts();
     } catch (e) {
       $('#app').innerHTML = '<div class="empty-card">加载失败：' + esc(e.message) + '</div>';
@@ -124,6 +129,7 @@
         '<div class="stat"><div class="stat-num">' + s.jobs_total + '</div><div class="stat-label">采集任务' + (s.jobs_running ? '（进行中 ' + s.jobs_running + '）' : '') + '</div></div>' +
         '<div class="stat"><div class="stat-num">' + (s.questions_total || 0) + '</div><div class="stat-label">用户问题（重点 ' + (s.questions_key || 0) + '）</div></div>' +
         '<div class="stat"><div class="stat-num">' + (s.ai_runs_total || 0) + '</div><div class="stat-label">AI 推荐分析</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (s.articles_total || 0) + '</div><div class="stat-label">内容文章</div></div>' +
       '</section>' +
       '<section class="card collect-card">' +
         '<div class="collect-head"><h2>信息采集</h2>' +
@@ -813,6 +819,492 @@
         render();
       } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '提交并分析'; }
     });
+  }
+
+  /* ---------------- 内容生产（模块四） ---------------- */
+  function updatePersonaDesc() {
+    const box = $('#persona-desc');
+    const sel = $('#cf-persona');
+    const custom = $('#cf-custom');
+    if (!box || !sel) return;
+    if (sel.value === 'custom') {
+      if (custom) custom.classList.remove('hidden');
+      box.innerHTML = '自定义人群：Agent 会用关键词匹配最接近的人群画像来推荐平台（含「学生/宿舍」→ 小红书；含「老人/父母」→ 今日头条；含「宝妈/孩子」→ 小红书·什么值得买）。';
+      return;
+    }
+    if (custom) custom.classList.add('hidden');
+    const p = (META.personas || []).find((x) => x.key === sel.value);
+    if (!p) { box.innerHTML = ''; return; }
+    box.innerHTML = '<b>' + esc(p.name) + '</b> · ' + esc(p.age || '') + ' — ' + esc(p.desc) +
+      '<br>最关心：' + esc(p.care) +
+      '<br>人群特征：' + (p.traits || []).map((t) => '<span class="tag-soft">' + esc(t) + '</span>').join(' ');
+  }
+
+  function renderPlatformChips() {
+    const box = $('#plat-options');
+    if (!box) return;
+    const rec = CONTENT_FORM.rec;
+    const recs = (rec && rec.recommendations) || [];
+    const byKey = {};
+    recs.forEach((r) => { byKey[r.key] = r; });
+    const activeKey = CONTENT_FORM.platform || (rec && rec.top ? rec.top.key : '');
+    const platforms = META.platforms || [];
+    const ordered = recs.length
+      ? recs.map((r) => r.key).filter((k) => platforms.some((p) => p.key === k))
+      : platforms.map((p) => p.key);
+    box.innerHTML = ordered.map((k) => {
+      const pl = platforms.find((p) => p.key === k) || {};
+      const r = byKey[k] || {};
+      return '<button type="button" class="plat-chip' + (k === activeKey ? ' active' : '') + '" data-plat="' + esc(k) + '" title="' + esc(pl.audience || '') + '">' +
+        esc(pl.name || k) + (r.recommended ? '<span class="rec-flag">推荐</span>' : '') + '</button>';
+    }).join('');
+    $$('.plat-chip', box).forEach((btn) => btn.addEventListener('click', () => {
+      CONTENT_FORM.platform = btn.dataset.plat;
+      renderPlatformChips();
+    }));
+    const hint = $('#plat-hint');
+    if (hint) {
+      const pl = platforms.find((p) => p.key === activeKey) || {};
+      if (!pl.key) { hint.innerHTML = ''; return; }
+      const r = byKey[activeKey] || {};
+      hint.innerHTML =
+        '<b>' + esc(pl.name) + '</b> ' + (CONTENT_FORM.platform ? '<span class="muted">（手动指定）</span>' : '<span class="muted">（Agent 按人群自动匹配）</span>') +
+        (CONTENT_FORM.platform ? ' <button type="button" class="btn btn-sm" id="btn-plat-auto">恢复 Agent 推荐</button>' : '') +
+        '<div>读者：' + esc(pl.audience) + '</div>' +
+        '<div>风格：' + esc(pl.style) + '</div>' +
+        '<div>篇幅：' + esc(pl.length) + ' · 标题：' + esc(pl.title_rule) + '</div>' +
+        (r.reason ? '<div class="plat-reason">匹配理由：' + esc(r.reason) + '</div>' : '');
+      const autoBtn = $('#btn-plat-auto');
+      if (autoBtn) autoBtn.addEventListener('click', () => { CONTENT_FORM.platform = ''; renderPlatformChips(); });
+    }
+  }
+
+  async function loadPlatformRecommend() {
+    const box = $('#plat-options');
+    if (!box) return;
+    let url = '/content/recommend?persona=' + encodeURIComponent(CONTENT_FORM.persona);
+    if (CONTENT_FORM.persona === 'custom') {
+      const c = (($('#cf-custom') && $('#cf-custom').value) || '').trim();
+      if (!c) {
+        box.innerHTML = '<div class="muted small">请先填写自定义人群描述，Agent 会据此匹配平台。</div>';
+        const hint = $('#plat-hint');
+        if (hint) hint.innerHTML = '';
+        return;
+      }
+      url += '&custom_persona=' + encodeURIComponent(c);
+    }
+    try {
+      CONTENT_FORM.rec = await api(url);
+      renderPlatformChips();
+    } catch (e) {
+      box.innerHTML = '<div class="muted small">平台推荐失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  function updatePickCount() {
+    const el = $('#pick-count');
+    if (!el) return;
+    const n = Object.keys(CONTENT_FORM.selected).filter((k) => CONTENT_FORM.selected[k]).length;
+    el.textContent = '已选 ' + n + ' / 共 ' + CONTENT_FORM.questions.length + ' 个问题';
+  }
+
+  function renderStudioQuestions() {
+    const box = $('#studio-questions');
+    if (!box) return;
+    const qs = CONTENT_FORM.questions;
+    if (!qs.length) {
+      box.innerHTML = '<div class="muted small">该商品还没有用户问题库。请先到 <a href="#/products/' + CONTENT_FORM.productId + '">商品详情页</a> 点「AI 挖掘问题」（或手动添加问题），再回来生成文章。</div>';
+      return;
+    }
+    box.innerHTML =
+      '<div class="q-pick-grid">' + qs.map((q) =>
+        '<label class="q-pick-item">' +
+          '<input type="checkbox" class="q-pick-chk" data-qid="' + q.id + '"' + (CONTENT_FORM.selected[q.id] ? ' checked' : '') + '>' +
+          (q.is_key ? '<span class="q-star" title="重点问题">★</span>' : '') +
+          '<span class="q-intent">' + esc(q.intent) + '</span>' +
+          '<span class="q-pick-text">' + esc(q.question) + '</span>' +
+        '</label>').join('') + '</div>' +
+      '<div class="q-pick-tools">' +
+        '<button type="button" class="btn btn-sm" id="btn-pick-keys">勾选全部重点问题</button>' +
+        '<button type="button" class="btn btn-sm" id="btn-pick-clear">清空</button>' +
+        '<span class="muted small" id="pick-count"></span>' +
+      '</div>';
+    $$('.q-pick-chk', box).forEach((chk) => chk.addEventListener('change', () => {
+      if (chk.checked) CONTENT_FORM.selected[chk.dataset.qid] = true;
+      else delete CONTENT_FORM.selected[chk.dataset.qid];
+      updatePickCount();
+    }));
+    $('#btn-pick-keys').addEventListener('click', () => {
+      CONTENT_FORM.selected = {};
+      qs.filter((q) => q.is_key).forEach((q) => { CONTENT_FORM.selected[q.id] = true; });
+      renderStudioQuestions();
+    });
+    $('#btn-pick-clear').addEventListener('click', () => {
+      CONTENT_FORM.selected = {};
+      renderStudioQuestions();
+    });
+    updatePickCount();
+  }
+
+  async function loadStudioQuestions() {
+    const box = $('#studio-questions');
+    if (!box) return;
+    if (!CONTENT_FORM.productId) {
+      box.innerHTML = '<div class="muted small">还没有商品，请先到「商品知识库」新建并补全参数。</div>';
+      return;
+    }
+    box.innerHTML = '<div class="muted small">加载问题库…</div>';
+    try {
+      const res = await api('/products/' + CONTENT_FORM.productId + '/questions');
+      CONTENT_FORM.questions = res.questions || [];
+      const valid = new Set(CONTENT_FORM.questions.map((q) => String(q.id)));
+      const kept = {};
+      Object.keys(CONTENT_FORM.selected).forEach((id) => {
+        if (CONTENT_FORM.selected[id] && valid.has(String(id))) kept[id] = true;
+      });
+      if (!Object.keys(kept).length && CONTENT_FORM.questions.length) {
+        const keys = CONTENT_FORM.questions.filter((q) => q.is_key);
+        const defs = keys.length ? keys : CONTENT_FORM.questions.slice(0, 5);
+        defs.forEach((q) => { kept[q.id] = true; });
+      }
+      CONTENT_FORM.selected = kept;
+      renderStudioQuestions();
+    } catch (e) {
+      box.innerHTML = '<div class="muted small">问题库加载失败：' + esc(e.message) + '</div>';
+    }
+  }
+
+  async function pollContentJob(jobId, btn) {
+    const box = $('#content-live');
+    if (box) {
+      box.classList.remove('hidden');
+      box.innerHTML = '<div class="job-live-head"><span class="badge job-running">Agent 执行中</span><span class="muted small">任务 #' + jobId + '</span></div><pre class="job-log">启动中…</pre>';
+    }
+    const started = Date.now();
+    while (Date.now() - started < 240000) {
+      let j;
+      try { j = await api('/jobs/' + jobId); } catch (e) { toast(e.message, 'err'); break; }
+      if (box) {
+        box.innerHTML =
+          '<div class="job-live-head">' +
+            '<span class="badge job-' + j.status + '">' + (JOB_LABEL[j.status] || j.status) + '</span>' +
+            '<span class="muted small">任务 #' + j.id + ' · ' + esc(JOB_TYPE_LABEL[j.input_type] || j.input_type) + ' · ' + esc(j.input_summary) + '</span>' +
+          '</div>' +
+          '<pre class="job-log">' + esc(j.log || '等待执行…') + '</pre>';
+      }
+      if (j.status === 'success') {
+        toast('文章已生成并入库（草稿），可展开查看和修改');
+        if (btn) { btn.disabled = false; btn.textContent = '生成文章'; }
+        setTimeout(() => render(), 900);
+        return j;
+      }
+      if (j.status === 'failed') {
+        toast('生成失败，详见 Agent 日志', 'err');
+        if (btn) { btn.disabled = false; btn.textContent = '生成文章'; }
+        return j;
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+    toast('文章仍在生成中，稍后刷新查看', 'warn');
+    if (btn) { btn.disabled = false; btn.textContent = '生成文章'; }
+  }
+
+  function copyText(text) {
+    const fallback = () => {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed'; ta.style.top = '-1000px'; ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus(); ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      ta.remove();
+      return ok;
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(() => true).catch(() => fallback());
+    }
+    return Promise.resolve(fallback());
+  }
+
+  function openArticleModal(a) {
+    openModal(
+      '<h3>编辑文章 #' + a.id + ' · ' + esc(a.platform_label) + ' · ' + esc(a.persona_label) + '</h3>' +
+      '<div class="form-grid" style="grid-template-columns:1fr">' +
+        '<label>标题<input id="ea-title" value="' + esc(a.title) + '"></label>' +
+        '<label>摘要<input id="ea-summary" value="' + esc(a.summary || '') + '"></label>' +
+        '<label>正文<textarea id="ea-body" rows="16">' + esc(a.body) + '</textarea></label>' +
+        '<label>标签（逗号或换行分隔，不带 #）<input id="ea-tags" value="' + esc((a.tags || []).join('，')) + '"></label>' +
+      '</div>' +
+      '<div class="modal-actions">' +
+        '<button class="btn" id="ea-cancel">取消</button>' +
+        '<button class="btn btn-primary" id="ea-save">保存</button>' +
+      '</div>');
+    const m = $('.modal');
+    if (m) m.classList.add('modal-wide');
+    $('#ea-cancel').addEventListener('click', closeModal);
+    $('#ea-save').addEventListener('click', async () => {
+      const body = {
+        title: $('#ea-title').value.trim(),
+        summary: $('#ea-summary').value.trim(),
+        body: $('#ea-body').value.trim(),
+        tags: $('#ea-tags').value.split(/[，,\n]/).map((s) => s.trim().replace(/^#/, '')).filter(Boolean),
+      };
+      if (!body.title || !body.body) return toast('标题和正文不能为空', 'warn');
+      try {
+        await api('/content/articles/' + a.id, { method: 'PATCH', body: body });
+        toast('已保存');
+        closeModal();
+        render();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  }
+
+  function articleCard(a, idx) {
+    const meta = a.meta || {};
+    const warns = meta.warnings || [];
+    const notes = meta.notes || [];
+    const facts = meta.facts_used || [];
+    const targets = meta.target_questions || [];
+    const covered = meta.covered_question_ids || [];
+    const tags = a.tags || [];
+    const verifiedN = facts.filter((f) => f.verified).length;
+    const hashPrefix = (a.platform === 'xiaohongshu' || a.platform === 'douyin') ? '#' : '';
+    return '<div class="card article-card" data-aid="' + a.id + '">' +
+      '<div class="art-head">' +
+        '<span class="plat-badge plat-' + esc(a.platform) + '">' + esc(a.platform_label || a.platform) + '</span>' +
+        '<span class="persona-chip">' + esc(a.persona_label || a.persona) + '</span>' +
+        '<span class="muted small">商品：<a href="#/products/' + a.product_id + '">' + esc(a.product_name || ('#' + a.product_id)) + '</a></span>' +
+        (a.status === 'approved' ? '<span class="badge verified">已定稿</span>' : '<span class="badge draft">草稿</span>') +
+        (meta.platform_auto ? '<span class="tag-soft">Agent 自动匹配平台</span>' : '') +
+        '<span class="muted small art-id">#' + a.id + ' · ' + a.word_count + ' 字 · ' + fmtTime(a.created_at) + '</span>' +
+      '</div>' +
+      '<div class="art-title-row">' +
+        '<h4 class="art-title">' + esc(a.title) + '</h4>' +
+        '<div class="art-ops">' +
+          '<button class="btn btn-sm btn-edit-article">编辑</button>' +
+          '<button class="btn btn-sm btn-approve-article">' + (a.status === 'approved' ? '退回草稿' : '定稿') + '</button>' +
+          '<button class="btn btn-sm btn-regen-article">重新生成</button>' +
+          '<button class="btn btn-sm btn-copy-article">复制</button>' +
+          '<button class="btn btn-sm btn-danger-ghost btn-del-article">删除</button>' +
+        '</div>' +
+      '</div>' +
+      (a.summary ? '<div class="art-summary muted small">' + esc(a.summary) + '</div>' : '') +
+      (tags.length ? '<div class="art-tags">' + tags.map((t) => '<span class="tag-chip">' + hashPrefix + esc(t) + '</span>').join('') + '</div>' : '') +
+      '<div class="art-foot small">' +
+        '<span class="muted">覆盖问题 ' + covered.length + '/' + targets.length + '</span>' +
+        (facts.length ? '<span class="muted"> · 事实引用 ' + verifiedN + '/' + facts.length + ' 条有知识库依据</span>' : '') +
+        (warns.length
+          ? '<span class="art-warn-flag"> · ⚠ 编造风险提醒 ' + warns.length + ' 条</span>'
+          : '<span class="art-ok-flag"> · ✓ 未发现编造参数 / 功能</span>') +
+        (notes.length ? '<span class="muted"> · 换算提醒 ' + notes.length + ' 条</span>' : '') +
+        (meta.platform_reason ? '<span class="muted"> · 平台理由：' + esc(meta.platform_reason) + '</span>' : '') +
+      '</div>' +
+      '<details class="art-details"' + (idx === 0 ? ' open' : '') + '>' +
+        '<summary>展开查看正文与核对详情</summary>' +
+        '<div class="art-body">' + esc(a.body) + '</div>' +
+        (warns.length
+          ? '<div class="art-warn"><div class="art-warn-title">⚠ 编造风险提醒（发布前请人工确认 / 修改）</div><ul>' +
+            warns.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul></div>'
+          : '') +
+        (notes.length
+          ? '<div class="art-notes"><div class="art-notes-title">换算 / 计算类数值提醒（如按假设电价、单位换算推导，请复核）</div><ul>' +
+            notes.map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul></div>'
+          : '') +
+        (facts.length
+          ? '<div class="art-block"><div class="ai-block-title">本文引用的知识库事实</div><div class="facts-wrap">' +
+            facts.map((f) => '<span class="fact-chip ' + (f.verified ? 'ok' : 'bad') + '">' + (f.verified ? '✓ ' : '⚠ ') + esc(f.key) + '：' + esc(f.value) + '</span>').join('') +
+            '</div></div>'
+          : '') +
+        (targets.length
+          ? '<div class="art-block"><div class="ai-block-title">目标用户问题（模块二问题库）</div><ul class="ai-ul">' +
+            targets.map((q) => '<li>' + (covered.indexOf(q.id) >= 0 ? '<span class="q-done">✓</span> ' : '<span class="q-todo">○</span> ') +
+              '<span class="q-intent">' + esc(q.intent) + '</span> ' + esc(q.question) + '</li>').join('') + '</ul></div>'
+          : '') +
+        (meta.cover_text ? '<div class="muted small" style="margin-top:8px">封面 / 配图建议：' + esc(meta.cover_text) + '</div>' : '') +
+        (meta.self_check ? '<div class="muted small">模型自检：' + esc(meta.self_check) + '（模型：' + esc(meta.model || a.source) + '）</div>' : '') +
+      '</details>' +
+    '</div>';
+  }
+
+  function bindArticleActions(articles) {
+    $$('.article-card', $('#app')).forEach((card) => {
+      const a = articles.find((x) => x.id === Number(card.dataset.aid));
+      if (!a) return;
+      $('.btn-edit-article', card).addEventListener('click', () => openArticleModal(a));
+      $('.btn-approve-article', card).addEventListener('click', async () => {
+        const next = a.status === 'approved' ? 'draft' : 'approved';
+        try {
+          await api('/content/articles/' + a.id, { method: 'PATCH', body: { status: next } });
+          toast(next === 'approved' ? '已定稿' : '已退回草稿');
+          render();
+        } catch (e) { toast(e.message, 'err'); }
+      });
+      $('.btn-regen-article', card).addEventListener('click', async (ev) => {
+        if (!confirm('按相同人群 / 平台 / 问题重新生成一篇？（会新增一篇草稿，不覆盖当前文章）')) return;
+        const btn = ev.currentTarget;
+        btn.disabled = true; btn.textContent = '生成中…';
+        try {
+          const r = await api('/content/articles/' + a.id + '/regenerate', { method: 'POST', body: {} });
+          toast('Agent 正在重新生成…');
+          pollContentJob(r.job_id, null);
+        } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '重新生成'; }
+      });
+      $('.btn-copy-article', card).addEventListener('click', async () => {
+        const hashPrefix = (a.platform === 'xiaohongshu' || a.platform === 'douyin') ? '#' : '';
+        const tags = (a.tags || []).map((t) => hashPrefix + t).join(' ');
+        const text = a.title + '\n\n' + a.body + (tags ? '\n\n' + tags : '');
+        const ok = await copyText(text);
+        toast(ok ? '已复制标题 + 正文 + 标签' : '复制失败，请展开正文手动复制', ok ? 'ok' : 'err');
+      });
+      $('.btn-del-article', card).addEventListener('click', async () => {
+        if (!confirm('删除文章 #' + a.id + '《' + a.title + '》？')) return;
+        try { await api('/content/articles/' + a.id, { method: 'DELETE' }); toast('已删除'); render(); }
+        catch (e) { toast(e.message, 'err'); }
+      });
+    });
+  }
+
+  async function viewContent() {
+    const res = await Promise.all([api('/products'), api('/content/articles')]);
+    const products = res[0], articles = res[1];
+    const personas = META.personas || [];
+    const platforms = META.platforms || [];
+    if (!CONTENT_FORM.productId || !products.some((p) => String(p.id) === String(CONTENT_FORM.productId))) {
+      CONTENT_FORM.productId = products.length ? String(products[0].id) : '';
+      CONTENT_FORM.questions = [];
+      CONTENT_FORM.selected = {};
+    }
+    if (!personas.some((p) => p.key === CONTENT_FORM.persona)) {
+      CONTENT_FORM.persona = personas.length ? personas[0].key : 'student';
+    }
+
+    const filtered = articles.filter((a) =>
+      (!CONTENT_FILTER.platform || a.platform === CONTENT_FILTER.platform) &&
+      (!CONTENT_FILTER.persona || a.persona === CONTENT_FILTER.persona));
+    const platSet = new Set(articles.map((a) => a.platform));
+    const persSet = new Set(articles.map((a) => a.persona));
+    const warnTotal = articles.filter((a) => a.status !== 'approved')
+      .reduce((n, a) => n + (((a.meta || {}).warnings || []).length), 0);
+
+    const prodOpts = products.map((p) =>
+      '<option value="' + p.id + '"' + (String(p.id) === String(CONTENT_FORM.productId) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.name) + '</option>').join('');
+    const personaOpts = personas.map((p) =>
+      '<option value="' + esc(p.key) + '"' + (p.key === CONTENT_FORM.persona ? ' selected' : '') + '>' + esc(p.name) + '（' + esc(p.age || '') + '）</option>').join('') +
+      '<option value="custom"' + (CONTENT_FORM.persona === 'custom' ? ' selected' : '') + '>自定义人群…</option>';
+    const platFilterOpts = '<option value="">全部平台</option>' + platforms.map((p) =>
+      '<option value="' + esc(p.key) + '"' + (CONTENT_FILTER.platform === p.key ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
+    const persFilterOpts = '<option value="">全部人群</option>' + personas.map((p) =>
+      '<option value="' + esc(p.key) + '"' + (CONTENT_FILTER.persona === p.key ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
+
+    $('#app').innerHTML =
+      '<header class="page-head">' +
+        '<div><h1>内容生产 Agent</h1>' +
+        '<p class="muted">按目标人群选择适配平台（小红书 / 知乎 / 今日头条 / 抖音 / 什么值得买 / B站 / 公众号）→ 基于商品知识库与用户问题生成该平台风格文章，并自动做事实核对、不编造参数</p></div>' +
+      '</header>' +
+      '<section class="stats-grid">' +
+        '<div class="stat"><div class="stat-num">' + articles.length + '</div><div class="stat-label">生成文章</div></div>' +
+        '<div class="stat"><div class="stat-num">' + platSet.size + '/' + platforms.length + '</div><div class="stat-label">覆盖平台</div></div>' +
+        '<div class="stat"><div class="stat-num">' + persSet.size + '</div><div class="stat-label">覆盖人群</div></div>' +
+        '<div class="stat"><div class="stat-num">' + warnTotal + '</div><div class="stat-label">编造风险提醒（未定稿）</div></div>' +
+      '</section>' +
+      '<section class="card studio">' +
+        '<div class="cat-head"><h3>生成工作流</h3><span class="muted small">① 选人群 → ② Agent 匹配平台 → ③ 勾选要回应的用户问题 → ④ 生成 · 事实核对</span></div>' +
+        '<div class="studio-steps">' +
+          '<div class="studio-step"><div class="step-no">1</div><div class="step-body">' +
+            '<div class="step-title">选择商品 &amp; 目标人群</div>' +
+            '<div class="row">' +
+              '<select id="cf-product" class="grow">' + prodOpts + '</select>' +
+              '<select id="cf-persona" class="grow">' + personaOpts + '</select>' +
+            '</div>' +
+            '<textarea id="cf-custom" rows="2" class="hidden" style="margin-top:8px" placeholder="自定义人群描述：例如 25~35 岁租房独居、注重生活品质的年轻上班族；或 帮退休父母挑风扇的子女"></textarea>' +
+            '<div id="persona-desc" class="persona-desc muted small"></div>' +
+          '</div></div>' +
+          '<div class="studio-step"><div class="step-no">2</div><div class="step-body">' +
+            '<div class="step-title">Agent 推荐平台 <span class="muted small" style="font-weight:400">（按人群活跃渠道排序，可点击手动切换）</span></div>' +
+            '<div id="plat-options" class="plat-options"><div class="muted small">匹配平台中…</div></div>' +
+            '<div id="plat-hint" class="plat-hint"></div>' +
+          '</div></div>' +
+          '<div class="studio-step"><div class="step-no">3</div><div class="step-body">' +
+            '<div class="step-title">文章要回应的用户问题 <span class="muted small" style="font-weight:400">（来自模块二问题库，默认勾选重点问题）</span></div>' +
+            '<div id="studio-questions"><div class="muted small">加载问题库…</div></div>' +
+          '</div></div>' +
+          '<div class="studio-step"><div class="step-no">4</div><div class="step-body">' +
+            '<div class="step-title">补充要求（可选）&amp; 生成</div>' +
+            '<div class="row">' +
+              '<input id="cf-extra" class="grow" placeholder="如：突出宿舍场景、语气更口语化；不要提及知识库没有的功能" value="' + esc(CONTENT_FORM.extra || '') + '">' +
+              '<button class="btn btn-primary" id="btn-generate-content">生成文章</button>' +
+            '</div>' +
+          '</div></div>' +
+        '</div>' +
+        '<div id="content-live" class="job-live hidden"></div>' +
+      '</section>' +
+      '<section>' +
+        '<div class="section-head"><h2>已生成文章</h2><span class="muted small">共 ' + articles.length + ' 篇' +
+          (filtered.length !== articles.length ? ' · 当前显示 ' + filtered.length + ' 篇' : '') + '</span></div>' +
+        '<div class="content-filters">' +
+          '<select id="cf-filter-platform">' + platFilterOpts + '</select>' +
+          '<select id="cf-filter-persona">' + persFilterOpts + '</select>' +
+          '<span class="muted small">生成后为草稿；确认事实无误后点「定稿」，可编辑 / 复制 / 重新生成</span>' +
+        '</div>' +
+        (filtered.length ? filtered.map((a, i) => articleCard(a, i)).join('')
+          : '<div class="empty-card">' + (articles.length ? '当前筛选条件下没有文章。' :
+            '还没有生成文章。在上方选好人群、平台和用户问题，点「生成文章」，Agent 会产出平台风格草稿（含事实核对提醒）。') + '</div>') +
+      '</section>';
+
+    updatePersonaDesc();
+    loadPlatformRecommend();
+    loadStudioQuestions();
+
+    $('#cf-product').addEventListener('change', (e) => {
+      CONTENT_FORM.productId = e.target.value;
+      CONTENT_FORM.questions = [];
+      CONTENT_FORM.selected = {};
+      loadStudioQuestions();
+    });
+    $('#cf-persona').addEventListener('change', (e) => {
+      CONTENT_FORM.persona = e.target.value;
+      CONTENT_FORM.platform = '';
+      updatePersonaDesc();
+      loadPlatformRecommend();
+      if (e.target.value === 'custom') {
+        const el = $('#cf-custom');
+        if (el) el.focus();
+      }
+    });
+    $('#cf-custom').addEventListener('change', () => {
+      if (CONTENT_FORM.persona === 'custom') {
+        CONTENT_FORM.platform = '';
+        loadPlatformRecommend();
+      }
+    });
+    $('#cf-extra').addEventListener('input', (e) => { CONTENT_FORM.extra = e.target.value; });
+    $('#cf-filter-platform').addEventListener('change', (e) => { CONTENT_FILTER.platform = e.target.value; render(); });
+    $('#cf-filter-persona').addEventListener('change', (e) => { CONTENT_FILTER.persona = e.target.value; render(); });
+
+    $('#btn-generate-content').addEventListener('click', async () => {
+      const btn = $('#btn-generate-content');
+      if (!CONTENT_FORM.productId) return toast('请先选择商品', 'warn');
+      const ids = Object.keys(CONTENT_FORM.selected).filter((k) => CONTENT_FORM.selected[k]).map(Number);
+      if (!ids.length) return toast('请至少勾选一个用户问题（推荐勾选 ★ 重点问题）', 'warn');
+      const custom = CONTENT_FORM.persona === 'custom' ? ((($('#cf-custom') && $('#cf-custom').value) || '').trim()) : '';
+      if (CONTENT_FORM.persona === 'custom' && !custom) return toast('请填写自定义人群描述', 'warn');
+      const body = {
+        persona: CONTENT_FORM.persona,
+        platform: CONTENT_FORM.platform || '',
+        question_ids: ids,
+        extra: ((($('#cf-extra') && $('#cf-extra').value) || '').trim()),
+        custom_persona: custom,
+      };
+      btn.disabled = true; btn.textContent = 'Agent 生成中…';
+      try {
+        const r = await api('/products/' + CONTENT_FORM.productId + '/content/generate', { method: 'POST', body: body });
+        toast('Agent 已启动：' + (r.persona_label || '') + ' → ' + (r.platform_label || ''));
+        pollContentJob(r.job_id, btn);
+      } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '生成文章'; }
+    });
+
+    bindArticleActions(articles);
   }
 
   window.addEventListener('hashchange', render);

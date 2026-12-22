@@ -19,19 +19,20 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
-from .agent import ai_analyzer, pipeline, question_miner
+from .agent import ai_analyzer, content_writer, pipeline, question_miner
 from .db import Base, engine, get_db
 from .models import (
     AiAnalysisRun,
     AuditLog,
     CollectionJob,
+    ContentArticle,
     Product,
     ProductEvidence,
     ProductParam,
     UserQuestion,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.2.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.3.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -80,7 +81,8 @@ def info():
         "project": "GEO（生成式引擎优化）实践项目 · 模块一 商品信息采集与商品知识库",
         "repo": "https://github.com/liaorunnan/geo",
         "version": APP_VERSION,
-        "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs", "/api/stats"],
+        "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
+                      "/api/questions", "/api/ai-analysis/runs", "/api/content/articles", "/api/stats"],
     }
 
 
@@ -611,6 +613,184 @@ def delete_ai_run(rid: int, db: Session = Depends(get_db)):
     db.commit()
 
 
+# ---------------------------------------------------------------- 内容生产（模块四：人群 → 平台 → 文章）
+
+def article_dict(a: ContentArticle, product_name: str = "") -> dict:
+    d = {
+        "id": a.id, "product_id": a.product_id, "product_name": product_name or "",
+        "persona": a.persona, "persona_label": a.persona_label or "",
+        "platform": a.platform, "platform_label": a.platform_label or "",
+        "title": a.title or "", "body": a.body or "",
+        "tags": _j(a.tags_json, []), "summary": a.summary or "",
+        "word_count": a.word_count or 0, "source": a.source or "llm",
+        "status": a.status or "draft", "meta": _j(a.meta_json, {}),
+        "created_at": _iso(a.created_at), "updated_at": _iso(a.updated_at),
+    }
+    return d
+
+
+def _get_article_or_404(db: Session, aid: int) -> ContentArticle:
+    a = db.get(ContentArticle, aid)
+    if not a:
+        raise HTTPException(404, "文章不存在")
+    return a
+
+
+@app.get("/api/content/recommend")
+def content_recommend(persona: str = "general", custom_persona: str = ""):
+    """人群 → 平台推荐（Agent 的平台匹配步骤；纯规则，可重复调用）。"""
+    if persona != "custom" and persona not in templates.PERSONA_MAP:
+        raise HTTPException(400, f"persona 仅支持：{'/'.join(templates.PERSONA_MAP)} / custom")
+    if persona == "custom" and not custom_persona.strip():
+        raise HTTPException(400, "自定义人群请填写 custom_persona 描述")
+    return content_writer.recommend_platforms(persona, custom_persona)
+
+
+@app.post("/api/products/{pid}/content/generate", status_code=201)
+def generate_content(
+    pid: int, body: schemas.ContentGenerateRequest, background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    p = _get_product_or_404(db, pid)
+    if not any((x.category or "") != "基础信息" for x in p.params):
+        raise HTTPException(400, "商品知识库只有基础信息，请先补充技术参数 / 功能等参数再生成文章")
+    persona = (body.persona or "general").strip()
+    custom = (body.custom_persona or "").strip()
+    if persona == "custom":
+        if not custom:
+            raise HTTPException(400, "自定义人群请填写人群描述")
+        plabel = custom[:40]
+    elif persona in templates.PERSONA_MAP:
+        plabel = templates.PERSONA_MAP[persona]["name"]
+    else:
+        raise HTTPException(400, f"persona 仅支持：{'/'.join(templates.PERSONA_MAP)} / custom")
+
+    platform = (body.platform or "").strip()
+    platform_auto = False
+    resolved_platform = platform
+    if platform:
+        if platform not in templates.PLATFORM_MAP:
+            raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+        plat_label = templates.PLATFORM_MAP[platform]["name"]
+    else:
+        rec = content_writer.recommend_platforms(persona, custom)
+        platform_auto = True
+        top = rec.get("top") or {}
+        resolved_platform = top.get("key") or "xiaohongshu"
+        plat_label = templates.PLATFORM_MAP.get(resolved_platform, {}).get("name", resolved_platform) + "（自动匹配）"
+
+    opts = {
+        "persona": persona, "custom_persona": custom, "platform": platform,
+        "question_ids": [int(x) for x in (body.question_ids or [])],
+        "extra": (body.extra or "").strip()[:500],
+    }
+    job = CollectionJob(
+        product_id=p.id, input_type="content_writing",
+        input_value=json.dumps(opts, ensure_ascii=False),
+        input_summary=f"内容生成：{p.name} × {plabel} → {plat_label}"[:500],
+        status="pending",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    background_tasks.add_task(content_writer.run_content_job, job.id)
+    return {
+        "job_id": job.id, "status": job.status,
+        "persona": persona, "persona_label": plabel,
+        "platform": resolved_platform,
+        "platform_label": plat_label, "platform_auto": platform_auto,
+    }
+
+
+@app.get("/api/content/articles")
+def list_articles(product_id: str = "", platform: str = "", persona: str = "", status: str = "",
+                  db: Session = Depends(get_db)):
+    query = (db.query(ContentArticle, Product.name)
+             .join(Product, ContentArticle.product_id == Product.id)
+             .order_by(ContentArticle.id.desc()))
+    if product_id.strip().isdigit():
+        query = query.filter(ContentArticle.product_id == int(product_id))
+    if platform:
+        query = query.filter(ContentArticle.platform == platform)
+    if persona:
+        query = query.filter(ContentArticle.persona == persona)
+    if status:
+        query = query.filter(ContentArticle.status == status)
+    return [article_dict(a, name) for a, name in query.limit(200).all()]
+
+
+@app.get("/api/content/articles/{aid}")
+def get_article(aid: int, db: Session = Depends(get_db)):
+    a = _get_article_or_404(db, aid)
+    p = db.get(Product, a.product_id)
+    return article_dict(a, p.name if p else "")
+
+
+@app.patch("/api/content/articles/{aid}")
+def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(get_db)):
+    a = _get_article_or_404(db, aid)
+    if body.title is not None:
+        t = body.title.strip()
+        if not t:
+            raise HTTPException(400, "标题不能为空")
+        a.title = t[:150]
+    if body.body is not None:
+        b = body.body.strip()
+        if not b:
+            raise HTTPException(400, "正文不能为空")
+        a.body = b
+        a.word_count = content_writer._count_words(b)
+    if body.tags is not None:
+        tags = []
+        for x in body.tags:
+            s = str(x or "").strip().lstrip("#").strip()
+            if s and s not in tags:
+                tags.append(s[:40])
+        a.tags_json = json.dumps(tags[:10], ensure_ascii=False)
+    if body.summary is not None:
+        a.summary = body.summary.strip()[:300]
+    if body.status is not None:
+        if body.status not in ("draft", "approved"):
+            raise HTTPException(400, "status 仅支持 draft / approved")
+        a.status = body.status
+    db.commit()
+    db.refresh(a)
+    return article_dict(a, db.get(Product, a.product_id).name if db.get(Product, a.product_id) else "")
+
+
+@app.post("/api/content/articles/{aid}/regenerate", status_code=201)
+def regenerate_article(aid: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    a = _get_article_or_404(db, aid)
+    p = _get_product_or_404(db, a.product_id)
+    meta = _j(a.meta_json, {})
+    saved = meta.get("options") if isinstance(meta.get("options"), dict) else {}
+    opts = {
+        "persona": saved.get("persona") or a.persona,
+        "custom_persona": saved.get("custom_persona") or "",
+        "platform": saved.get("platform") or ("" if meta.get("platform_auto") else a.platform),
+        "question_ids": saved.get("question_ids") or [q.get("id") for q in (meta.get("target_questions") or []) if q.get("id")],
+        "extra": saved.get("extra") or "",
+    }
+    job = CollectionJob(
+        product_id=p.id, input_type="content_writing",
+        input_value=json.dumps(opts, ensure_ascii=False),
+        input_summary=f"重新生成：文章 #{a.id}《{a.title[:40]}》→ {a.platform_label}"[:500],
+        status="pending",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    background_tasks.add_task(content_writer.run_content_job, job.id)
+    return {"job_id": job.id, "status": job.status}
+
+
+@app.delete("/api/content/articles/{aid}", status_code=204)
+def delete_article(aid: int, db: Session = Depends(get_db)):
+    a = _get_article_or_404(db, aid)
+    db.delete(a)
+    db.commit()
+
+
 # ---------------------------------------------------------------- 审核
 
 @app.post("/api/products/{pid}/audit")
@@ -714,6 +894,7 @@ def get_stats(db: Session = Depends(get_db)):
     questions_total = db.scalar(select(func.count(UserQuestion.id))) or 0
     questions_key = db.scalar(select(func.count(UserQuestion.id)).where(UserQuestion.is_key.is_(True))) or 0
     ai_runs_total = db.scalar(select(func.count(AiAnalysisRun.id))) or 0
+    articles_total = db.scalar(select(func.count(ContentArticle.id))) or 0
     return {
         "products_total": total_products,
         "products_by_status": by_status,
@@ -724,4 +905,5 @@ def get_stats(db: Session = Depends(get_db)):
         "questions_total": questions_total,
         "questions_key": questions_key,
         "ai_runs_total": ai_runs_total,
+        "articles_total": articles_total,
     }
