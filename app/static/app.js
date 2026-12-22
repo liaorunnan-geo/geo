@@ -24,6 +24,7 @@
   const REVIEW_ACTION_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', resubmit: '重新提交审核' };
   /* 模块六：发布中心 */
   const PUB_FILTER = { status: '' };
+  let PUBLISH_DISABLED = {};
   const PUB_STATUS_LABEL = { queued: '待发布', processing: '发布中', published: '已发布', draft_saved: '已存草稿', failed: '发布失败', canceled: '已取消' };
   const PUB_STATUS_BADGE = { queued: 'pending_review', processing: 'pending_review', published: 'approved', draft_saved: 'draft', failed: 'rejected', canceled: 'draft' };
   const PLAN_ACTION_LABEL = {
@@ -1512,9 +1513,10 @@
   }
 
   function openPublishModal(a) {
-    const platforms = META.platforms || [];
+    const platforms = (META.platforms || []).filter((p) => !PUBLISH_DISABLED[p.key]);
+    const preferred = PUBLISH_DISABLED[a.platform] ? (platforms[0] || {}).key : a.platform;
     const opts = platforms.map((p) =>
-      '<option value="' + esc(p.key) + '"' + (p.key === a.platform ? ' selected' : '') + '>' + esc(p.name) + (p.key === a.platform ? '（文章原平台）' : '') + '</option>').join('');
+      '<option value="' + esc(p.key) + '"' + (p.key === preferred ? ' selected' : '') + '>' + esc(p.name) + (p.key === a.platform ? '（文章原平台）' : '') + '</option>').join('');
     openModal(
       '<h3>生成发布任务 · 文章 #' + a.id + '</h3>' +
       '<div class="review-brief">' +
@@ -1678,7 +1680,10 @@
       api('/publish/summary'),
     ]);
     const articles = res[0], tasks = res[1], summary = res[2] || {};
+    PUBLISH_DISABLED = summary.disabled_platforms || {};
     const platforms = META.platforms || [];
+    const disabledKeys = Object.keys(PUBLISH_DISABLED);
+    const enabledPlatforms = platforms.filter((p) => !PUBLISH_DISABLED[p.key]);
     const filtered = tasks.filter((p) => !PUB_FILTER.status || p.status === PUB_FILTER.status);
     const statusOpts = [['', '全部状态'], ['queued', '待发布'], ['processing', '发布中'], ['published', '已发布'], ['draft_saved', '已存草稿'], ['failed', '发布失败'], ['canceled', '已取消']]
       .map(([v, label]) => '<option value="' + v + '"' + (PUB_FILTER.status === v ? ' selected' : '') + '>' + label + '</option>').join('');
@@ -1716,7 +1721,11 @@
         '<div class="cat-head"><h3>发布工作流（发布主 Agent 编排）</h3><span class="muted small">浏览器控制统一走 WorkBuddy 浏览器技能（Chrome 复用本机登录态）；对外发布前必须人工确认</span></div>' +
         '<div class="orch-pipeline">' + pipelineHtml + '</div>' +
         '<div class="muted small">技能库共 34 个技能（生成 23 + 发布 11）：浏览器发布子Agent 候选 7 个平台技能 + 存草稿兜底；平台入口：' +
-          platforms.map((p) => '<span class="tag-soft">' + esc(p.name) + '</span>').join(' ') + '</div>' +
+          enabledPlatforms.map((p) => '<span class="tag-soft">' + esc(p.name) + '</span>').join(' ') + '</div>' +
+        (disabledKeys.length ? '<div class="pub-disabled-note">渠道规则（已停用发布）：' + disabledKeys.map((k) => {
+          const p = platforms.find((x) => x.key === k);
+          return '<b>' + esc(p ? p.name : k) + '</b> — ' + esc(PUBLISH_DISABLED[k]);
+        }).join('；') + '</div>' : '') +
       '</section>' +
       '<section>' +
         '<div class="section-head"><h2>可发布文章（人工审核通过）</h2><span class="muted small">共 ' + articles.length + ' 篇</span></div>' +

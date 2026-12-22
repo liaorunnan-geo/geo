@@ -24,6 +24,15 @@ KIND_LABELS = {
     "draft_saved": "已存草稿", "failed": "发布失败", "canceled": "已取消",
 }
 
+# 渠道红线（项目所有者指示 2026-12-23）：不发布到小红书。系统在此统一硬禁，避免后续误发。
+DISABLED_PLATFORMS = {
+    "xiaohongshu": "项目所有者规则：不发布到小红书（2026-12-23 起）",
+}
+
+
+def platform_disabled_reason(platform_key: str) -> str:
+    return DISABLED_PLATFORMS.get(platform_key, "")
+
 # ---------------------------------------------------------------- 7 平台浏览器发布剧本
 
 PUBLISH_PLAYBOOKS = {
@@ -137,6 +146,9 @@ def _iso(dt) -> str:
 
 
 def playbook(platform_key: str) -> dict:
+    reason = platform_disabled_reason(platform_key)
+    if reason:
+        raise ValueError(reason)
     pb = PUBLISH_PLAYBOOKS.get(platform_key)
     if not pb:
         raise ValueError(f"不支持的发布平台：{platform_key}")

@@ -35,7 +35,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.5.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.5.1")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -957,6 +957,9 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
     platform = (body.platform or a.platform or "").strip()
     if platform not in templates.PLATFORM_MAP:
         raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+    disabled_reason = publish_orchestrator.platform_disabled_reason(platform)
+    if disabled_reason:
+        raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」已停用发布：{disabled_reason}")
     if platform not in publish_orchestrator.PUBLISH_PLAYBOOKS:
         raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」暂未配置浏览器发布剧本")
     existing = (db.query(ContentPublication)
@@ -1082,6 +1085,7 @@ def publish_summary(db: Session = Depends(get_db)):
         "draft_saved": counts.get("draft_saved", 0),
         "failed": counts.get("failed", 0),
         "canceled": counts.get("canceled", 0),
+        "disabled_platforms": publish_orchestrator.DISABLED_PLATFORMS,
     }
 
 
