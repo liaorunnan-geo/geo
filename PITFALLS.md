@@ -68,5 +68,11 @@
 - **解决**：`_find_test_cond(text, match)` 只在匹配值同一行的紧邻后半句/前半句里找条件短语
 - **预防**：从行文里摘录附属信息（测试条件、单位）必须限定在同句/同行范围；这是防编造/防误标的关键
 
+### G-011 前端 api() 地址拼接写反，页面全量 404「Not Found」`[亲历 2026-12-22]`
+- **现象**：上线后打开页面，侧栏样式正常，主区域显示「无法连接服务：Not Found」
+- **原因**：app.js 的 api() 写成 `path.charAt(0)==='/' && path.indexOf('/api')!==0 ? path : API+path`，逻辑写反；`/meta` 被原样 fetch 成 `/meta` 而不是 `/api/meta`，全部 404
+- **解决**：改成 `path.indexOf('/api')===0 ? path : API+path`（commit 2abbf01）
+- **预防**：前端不能只做 `node --check` 语法检查 + curl 后端接口；**上线后必须真实加载页面端到端验证**——本机无头 Chrome 即可：`chrome --headless=new --dump-dom --virtual-time-budget=9000 <url>` 查渲染出的 DOM，`--screenshot` 截图目检
+
 ---
 *持续更新。每次踩坑当场记录。*
