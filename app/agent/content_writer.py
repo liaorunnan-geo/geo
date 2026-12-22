@@ -343,7 +343,7 @@ TESTIMONIAL_RE = re.compile(
 )
 
 # 面向读者的文章里不应出现的内部术语
-INTERNAL_TERMS = ["知识库", "参数表", "六类模板", "模块二", "模块三"]
+INTERNAL_TERMS = ["知识库", "六类模板", "模块二", "模块三"]
 
 
 def _norm_text(s: str) -> str:
@@ -473,7 +473,10 @@ def validate_article(product: Product, article: dict, questions) -> dict:
 
     for m_test in TESTIMONIAL_RE.finditer(text):
         tail = text[m_test.start(): m_test.start() + 40]
+        pre = text[max(0, m_test.start() - 12): m_test.start()]
         if "因人而异" in tail or "因人而" in tail:
+            continue
+        if any(k in pre for k in ("不会", "不易", "不容易", "不怕", "别担心", "不至于", "免得")):
             continue
         warn(f"文中出现他人评价/证言式表述「{m_test.group(0)}」，属虚构体验，请改为客观描述或删除")
         break
