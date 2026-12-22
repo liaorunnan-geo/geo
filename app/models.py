@@ -30,6 +30,7 @@ class Product(Base):
     params = relationship("ProductParam", back_populates="product", cascade="all, delete-orphan")
     evidence = relationship("ProductEvidence", back_populates="product", cascade="all, delete-orphan")
     audits = relationship("AuditLog", back_populates="product", cascade="all, delete-orphan")
+    questions = relationship("UserQuestion", back_populates="product", cascade="all, delete-orphan")
 
 
 class ProductParam(Base):
@@ -91,3 +92,22 @@ class AuditLog(Base):
     created_at = Column(DateTime, default=utcnow)
 
     product = relationship("Product", back_populates="audits")
+
+
+class UserQuestion(Base):
+    """用户问题库（模块二）：消费者会问 AI 的问题。"""
+    __tablename__ = "user_questions"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    intent = Column(String(32), nullable=False, default="选购")        # 价格/静音/节能/场景/对比/选购/功能
+    question = Column(Text, nullable=False)                             # 消费者问题
+    advantage = Column(Text, default="")                                # 对应本品优势/参数（知识库事实）
+    rationale = Column(Text, default="")                                # 为什么消费者会问
+    priority = Column(Integer, default=60)                              # 0-100 热度×匹配度
+    is_key = Column(Boolean, default=False)                             # 是否重点问题（5~10 个）
+    source = Column(String(16), default="llm")                          # llm / rule / manual
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    product = relationship("Product", back_populates="questions")

@@ -14,6 +14,9 @@ FIELD_HINTS = {
 
 STATUS_LABELS = {"draft": "草稿", "pending_review": "待审核", "verified": "已入库", "rejected": "已驳回"}
 
+# 用户问题挖掘的 7 类意图（模块二）
+QUESTION_INTENTS = ["价格", "静音", "节能", "场景", "对比", "选购", "功能"]
+
 
 def meta() -> dict:
     return {
@@ -22,6 +25,8 @@ def meta() -> dict:
             for c in CATEGORIES
         ],
         "statuses": STATUS_LABELS,
+        "question_intents": QUESTION_INTENTS,
+        "question_targets": {"min": 30, "max": 50, "key_min": 5, "key_max": 10},
     }
 
 

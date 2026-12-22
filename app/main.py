@@ -17,9 +17,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
-from .agent import pipeline
+from .agent import pipeline, question_miner
 from .db import Base, engine, get_db
-from .models import AuditLog, CollectionJob, Product, ProductEvidence, ProductParam
+from .models import AuditLog, CollectionJob, Product, ProductEvidence, ProductParam, UserQuestion
 
 APP_VERSION = os.getenv("APP_VERSION", "0.2.0")
 BASE_DIR = Path(__file__).resolve().parent
@@ -141,6 +141,36 @@ def job_dict(j: CollectionJob) -> dict:
         "input_summary": j.input_summary, "status": j.status, "log": j.log or "",
         "created_at": _iso(j.created_at), "finished_at": _iso(j.finished_at),
     }
+
+
+_INTENT_ORDER = {n: i for i, n in enumerate(templates.QUESTION_INTENTS)}
+
+
+def question_dict(q: UserQuestion, product_name: str = "") -> dict:
+    d = {
+        "id": q.id, "product_id": q.product_id, "intent": q.intent, "question": q.question,
+        "advantage": q.advantage or "", "rationale": q.rationale or "",
+        "priority": q.priority or 0, "is_key": bool(q.is_key), "source": q.source or "",
+        "created_at": _iso(q.created_at), "updated_at": _iso(q.updated_at),
+    }
+    if product_name:
+        d["product_name"] = product_name
+    return d
+
+
+def sort_questions(qs):
+    return sorted(
+        qs,
+        key=lambda q: (0 if q.is_key else 1, _INTENT_ORDER.get(q.intent, 99), -(q.priority or 0), q.id or 0),
+    )
+
+
+def _ensure_key_capacity(db: Session, pid: int):
+    n = db.query(UserQuestion).filter(
+        UserQuestion.product_id == pid, UserQuestion.is_key.is_(True)
+    ).count()
+    if n >= question_miner.KEY_MAX:
+        raise HTTPException(400, f"重点问题最多 {question_miner.KEY_MAX} 个（当前 {n} 个），请先取消一个再设新的")
 
 
 def _get_product_or_404(db: Session, pid: int) -> Product:
@@ -311,6 +341,120 @@ def delete_evidence(eid: int, db: Session = Depends(get_db)):
     db.commit()
 
 
+# ---------------------------------------------------------------- 用户问题库（模块二）
+
+@app.post("/api/products/{pid}/questions/generate", status_code=201)
+def generate_questions(pid: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    p = _get_product_or_404(db, pid)
+    if not p.params:
+        raise HTTPException(400, "商品知识库为空，请先补充参数再挖掘问题")
+    job = CollectionJob(
+        product_id=pid, input_type="question_mining", input_value="",
+        input_summary=f"问题挖掘：{p.name}"[:500], status="pending",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    background_tasks.add_task(question_miner.run_mining_job, job.id)
+    return {"job_id": job.id, "status": job.status}
+
+
+@app.get("/api/products/{pid}/questions")
+def list_product_questions(pid: int, db: Session = Depends(get_db)):
+    _get_product_or_404(db, pid)
+    qs = sort_questions(db.query(UserQuestion).filter(UserQuestion.product_id == pid).all())
+    return {
+        "product_id": pid,
+        "total": len(qs),
+        "key_count": sum(1 for q in qs if q.is_key),
+        "questions": [question_dict(q) for q in qs],
+    }
+
+
+@app.post("/api/products/{pid}/questions", status_code=201)
+def add_question(pid: int, body: schemas.QuestionCreate, db: Session = Depends(get_db)):
+    _get_product_or_404(db, pid)
+    qtext = (body.question or "").strip()
+    if not qtext:
+        raise HTTPException(400, "问题不能为空")
+    intent = (body.intent or "").strip()
+    if intent not in templates.QUESTION_INTENTS:
+        raise HTTPException(400, f"intent 仅支持：{'/'.join(templates.QUESTION_INTENTS)}")
+    is_key = bool(body.is_key)
+    if is_key:
+        _ensure_key_capacity(db, pid)
+    q = UserQuestion(
+        product_id=pid, intent=intent, question=qtext[:300],
+        advantage=(body.advantage or "").strip()[:300], rationale=(body.rationale or "").strip()[:300],
+        priority=max(0, min(100, int(body.priority or 60))), is_key=is_key, source="manual",
+    )
+    db.add(q)
+    db.commit()
+    db.refresh(q)
+    return question_dict(q)
+
+
+@app.patch("/api/questions/{qid}")
+def update_question(qid: int, body: schemas.QuestionUpdate, db: Session = Depends(get_db)):
+    q = db.get(UserQuestion, qid)
+    if not q:
+        raise HTTPException(404, "问题不存在")
+    if body.intent is not None:
+        if body.intent.strip() not in templates.QUESTION_INTENTS:
+            raise HTTPException(400, f"intent 仅支持：{'/'.join(templates.QUESTION_INTENTS)}")
+        q.intent = body.intent.strip()
+    if body.question is not None:
+        t = body.question.strip()
+        if not t:
+            raise HTTPException(400, "问题不能为空")
+        q.question = t[:300]
+    if body.advantage is not None:
+        q.advantage = body.advantage.strip()[:300]
+    if body.rationale is not None:
+        q.rationale = body.rationale.strip()[:300]
+    if body.priority is not None:
+        q.priority = max(0, min(100, int(body.priority)))
+    if body.is_key is not None:
+        if body.is_key and not q.is_key:
+            _ensure_key_capacity(db, q.product_id)
+        q.is_key = bool(body.is_key)
+    db.commit()
+    db.refresh(q)
+    return question_dict(q)
+
+
+@app.delete("/api/questions/{qid}", status_code=204)
+def delete_question(qid: int, db: Session = Depends(get_db)):
+    q = db.get(UserQuestion, qid)
+    if not q:
+        raise HTTPException(404, "问题不存在")
+    db.delete(q)
+    db.commit()
+
+
+@app.delete("/api/products/{pid}/questions", status_code=204)
+def clear_product_questions(pid: int, db: Session = Depends(get_db)):
+    _get_product_or_404(db, pid)
+    db.query(UserQuestion).filter(UserQuestion.product_id == pid).delete(synchronize_session=False)
+    db.commit()
+
+
+@app.get("/api/questions")
+def list_all_questions(intent: str = "", key_only: bool = False, product_id: str = "", db: Session = Depends(get_db)):
+    query = db.query(UserQuestion, Product.name).join(Product, UserQuestion.product_id == Product.id)
+    if intent:
+        query = query.filter(UserQuestion.intent == intent)
+    if key_only:
+        query = query.filter(UserQuestion.is_key.is_(True))
+    if product_id.strip().isdigit():
+        query = query.filter(UserQuestion.product_id == int(product_id))
+    rows = query.all()
+    qs = [question_dict(q, name) for q, name in rows]
+    qs.sort(key=lambda d: (d["product_id"], 0 if d["is_key"] else 1,
+                           _INTENT_ORDER.get(d["intent"], 99), -d["priority"], d["id"]))
+    return qs
+
+
 # ---------------------------------------------------------------- 审核
 
 @app.post("/api/products/{pid}/audit")
@@ -411,6 +555,8 @@ def get_stats(db: Session = Depends(get_db)):
     jobs_running = db.scalar(
         select(func.count(CollectionJob.id)).where(CollectionJob.status.in_(["pending", "running"]))
     ) or 0
+    questions_total = db.scalar(select(func.count(UserQuestion.id))) or 0
+    questions_key = db.scalar(select(func.count(UserQuestion.id)).where(UserQuestion.is_key.is_(True))) or 0
     return {
         "products_total": total_products,
         "products_by_status": by_status,
@@ -418,4 +564,6 @@ def get_stats(db: Session = Depends(get_db)):
         "params_verified": params_verified,
         "jobs_total": jobs_total,
         "jobs_running": jobs_running,
+        "questions_total": questions_total,
+        "questions_key": questions_key,
     }

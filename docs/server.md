@@ -15,7 +15,7 @@
 - 代码：`app/`（FastAPI + 前端 SPA `app/static/` + 采集 Agent `app/agent/`），容器内 8000 端口，经 docker compose 映射到宿主机 **16688**
 - 访问：http://119.29.166.205:16688 （模块一：商品信息采集与商品知识库，文档见 `docs/module1-product-kb.md`）
 - 数据：PostgreSQL 库 `geo`（`DATABASE_URL=postgresql+psycopg://geo:密码@postgres:5432/geo`，表由应用启动时自动创建）；上传文件卷 `geo_uploads:/srv/uploads`
-- 可选环境变量（`.env`）：`LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`，为空走内置规则提取器
+- 环境变量（`.env`，随 `.secrets/geo.env` 入库）：`LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL`（当前配的是阿里云百炼 `qwen-plus`，兼容 OpenAI 协议）；`LLM_API_KEY` 为空时回退内置规则模板
 - 部署目录（服务器）：`/home/ubuntu/geo/`
 - 启动：`cd /home/ubuntu/geo && docker compose up -d --build`
 - 验证：`curl http://119.29.166.205:16688/health` → `{"status":"ok"}`

@@ -13,6 +13,8 @@
   const STATUS_LABEL = { draft: '草稿', pending_review: '待审核', verified: '已入库', rejected: '已驳回' };
   const JOB_LABEL = { pending: '排队中', running: '采集中', success: '已完成', failed: '失败' };
   const AUDIT_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', reset: '退回草稿' };
+  const JOB_TYPE_LABEL = { question_mining: '问题挖掘', url: '商品链接', text: '文本', pdf: 'PDF', excel: 'Excel/CSV', image: '图片' };
+  const QQ_FILTER = { intent: '', keyOnly: false };
   const UNIT_HINT = { price: '元' };
 
   let META = null;
@@ -76,11 +78,13 @@
     let ctx = { name: 'products' };
     if (h.indexOf('products/') === 0) ctx = { name: 'product', id: h.split('/')[1] };
     else if (h.indexOf('jobs') === 0) ctx = { name: 'jobs' };
+    else if (h.indexOf('questions') === 0) ctx = { name: 'questions' };
     $$('.nav-item').forEach((a) =>
       a.classList.toggle('active', a.dataset.nav === (ctx.name === 'product' ? 'products' : ctx.name)));
     try {
       if (ctx.name === 'product') await viewProduct(ctx.id);
       else if (ctx.name === 'jobs') await viewJobs();
+      else if (ctx.name === 'questions') await viewQuestions();
       else await viewProducts();
     } catch (e) {
       $('#app').innerHTML = '<div class="empty-card">加载失败：' + esc(e.message) + '</div>';
@@ -116,6 +120,7 @@
         '<div class="stat"><div class="stat-num">' + (s.products_by_status.verified || 0) + '</div><div class="stat-label">已入库</div></div>' +
         '<div class="stat"><div class="stat-num">' + s.params_total + '</div><div class="stat-label">参数总数（已核对 ' + s.params_verified + '）</div></div>' +
         '<div class="stat"><div class="stat-num">' + s.jobs_total + '</div><div class="stat-label">采集任务' + (s.jobs_running ? '（进行中 ' + s.jobs_running + '）' : '') + '</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (s.questions_total || 0) + '</div><div class="stat-label">用户问题（重点 ' + (s.questions_key || 0) + '）</div></div>' +
       '</section>' +
       '<section class="card collect-card">' +
         '<div class="collect-head"><h2>信息采集</h2>' +
@@ -188,11 +193,11 @@
     });
   }
 
-  async function pollJob(jobId) {
-    const box = $('#job-live');
+  async function pollJob(jobId, boxSel) {
+    const box = $(boxSel || '#job-live');
     if (!box) return;
     box.classList.remove('hidden');
-    box.innerHTML = '<div class="job-live-head"><span class="badge job-running">采集中</span><span class="muted small">任务 #' + jobId + '</span></div>';
+    box.innerHTML = '<div class="job-live-head"><span class="badge job-running">执行中</span><span class="muted small">任务 #' + jobId + '</span></div>';
     const started = Date.now();
     while (Date.now() - started < 150000) {
       let j;
@@ -200,12 +205,14 @@
       box.innerHTML =
         '<div class="job-live-head">' +
           '<span class="badge job-' + j.status + '">' + (JOB_LABEL[j.status] || j.status) + '</span>' +
-          '<span class="muted small">任务 #' + j.id + ' · ' + esc(j.input_type) + ' · ' + esc(j.input_summary) + '</span>' +
+          '<span class="muted small">任务 #' + j.id + ' · ' + esc(JOB_TYPE_LABEL[j.input_type] || j.input_type) + ' · ' + esc(j.input_summary) + '</span>' +
         '</div>' +
         '<pre class="job-log">' + esc(j.log || '等待执行…') + '</pre>';
       if (j.status === 'success') {
-        toast('采集完成，已生成待核验草稿');
-        setTimeout(() => { if (j.product_id) location.hash = '#/products/' + j.product_id; }, 700);
+        const isMining = j.input_type === 'question_mining';
+        toast(isMining ? '问题挖掘完成，已更新问题库' : '采集完成，已生成待核验草稿');
+        const target = j.product_id ? '#/products/' + j.product_id : '#/products';
+        setTimeout(() => { if (location.hash === target) render(); else location.hash = target; }, 700);
         return j;
       }
       if (j.status === 'failed') {
@@ -283,8 +290,92 @@
       '<td class="p-actions"><button class="btn btn-sm btn-primary btn-save-edit">保存</button> <button class="btn btn-sm btn-cancel-edit">取消</button></td>';
   }
 
+  function qItemHtml(q) {
+    const srcLabel = q.source === 'llm' ? 'LLM' : q.source === 'rule' ? '规则' : '手动';
+    return '<div class="q-item' + (q.is_key ? ' is-key' : '') + '" data-qid="' + q.id + '">' +
+      '<span class="q-intent">' + esc(q.intent) + '</span>' +
+      '<span class="q-text">' + esc(q.question) + '</span>' +
+      '<span class="q-adv muted small">' + (q.advantage ? '契合：' + esc(q.advantage) : '') + '</span>' +
+      '<span class="q-score" title="热度×匹配度">' + (q.priority || 0) + '</span>' +
+      '<span class="muted small">' + srcLabel + '</span>' +
+      '<span class="q-ops">' +
+        '<label class="q-key-toggle" title="设为重点问题（5~10 个）"><input type="checkbox" class="chk-qkey"' + (q.is_key ? ' checked' : '') + '> 重点</label>' +
+        '<button class="btn btn-sm btn-qedit">编辑</button>' +
+        '<button class="btn btn-sm btn-qdel">删</button>' +
+      '</span>' +
+    '</div>';
+  }
+
+  function qSectionHtml(qres) {
+    const qs = qres.questions || [];
+    const keyQs = qs.filter((q) => q.is_key);
+    const otherQs = qs.filter((q) => !q.is_key);
+    let body;
+    if (!qs.length) {
+      body = '<div class="q-empty muted small">还没有问题库。点击「AI 挖掘问题」：基于商品知识库调用 LLM，生成 30~50 个消费者会问 AI 的问题（覆盖 价格 / 静音 / 节能 / 场景 / 对比 / 选购 / 功能 七类意图），并自动挑出最匹配本品优势的 5~10 个重点问题。</div>';
+    } else {
+      body =
+        (keyQs.length ? '<div class="qkey-block"><div class="qkey-title">★ 重点问题（最匹配本品优势，' + keyQs.length + ' 个）</div>' + keyQs.map(qItemHtml).join('') + '</div>' : '') +
+        (otherQs.length ? '<div class="q-all-title muted small">其他候选问题（' + otherQs.length + ' 个）</div>' + otherQs.map(qItemHtml).join('') : '');
+    }
+    return '<section class="card qcard">' +
+      '<div class="cat-head qhead">' +
+        '<h3>用户问题挖掘 <span class="qsub muted small">消费者会问 AI 的问题</span></h3>' +
+        '<span class="muted small">共 ' + qs.length + ' 个 · 重点 ' + keyQs.length + ' 个</span>' +
+        '<span class="grow"></span>' +
+        '<button class="btn btn-sm" id="btn-add-question">手动添加</button>' +
+        '<button class="btn btn-sm btn-primary" id="btn-mine">AI 挖掘问题</button>' +
+        (qs.length ? '<button class="btn btn-sm btn-danger-ghost" id="btn-clear-questions">清空</button>' : '') +
+      '</div>' +
+      '<div id="mine-live" class="job-live hidden"></div>' +
+      body +
+    '</section>';
+  }
+
+  function openQuestionModal(p, q) {
+    const isEdit = !!q;
+    const intents = (META.question_intents || []).map((i) =>
+      '<option' + (isEdit && q.intent === i ? ' selected' : '') + '>' + esc(i) + '</option>').join('');
+    openModal(
+      '<h3>' + (isEdit ? '编辑问题' : '手动添加问题') + '</h3>' +
+      '<div class="form-grid" style="grid-template-columns:1fr">' +
+        '<label>意图（用户目的）<select id="q-intent">' + intents + '</select></label>' +
+        '<label>问题（消费者会怎么问 AI）<textarea id="q-text" rows="2">' + esc(isEdit ? q.question : '') + '</textarea></label>' +
+        '<label>对应本品优势 / 参数（知识库事实）<input id="q-adv" value="' + esc(isEdit ? q.advantage : '') + '" placeholder="如：噪声 65 dB / 3 档风速 / 售价 299 元"></label>' +
+        '<label>备注 / 为什么消费者会问<input id="q-why" value="' + esc(isEdit ? q.rationale : '') + '"></label>' +
+        '<div class="row">' +
+          '<label style="flex:0 0 120px">优先级（0-100）<input id="q-pri" type="number" min="0" max="100" value="' + (isEdit ? q.priority : 70) + '"></label>' +
+          '<label class="qkey-check"><input type="checkbox" id="q-key"' + (isEdit && q.is_key ? ' checked' : '') + '> 标为重点问题（最匹配本品优势）</label>' +
+        '</div>' +
+      '</div>' +
+      '<div class="modal-actions">' +
+        '<button class="btn" id="q-cancel">取消</button>' +
+        '<button class="btn btn-primary" id="q-save">' + (isEdit ? '保存' : '添加') + '</button>' +
+      '</div>');
+    $('#q-cancel').addEventListener('click', closeModal);
+    $('#q-save').addEventListener('click', async () => {
+      const body = {
+        intent: $('#q-intent').value,
+        question: $('#q-text').value.trim(),
+        advantage: $('#q-adv').value.trim(),
+        rationale: $('#q-why').value.trim(),
+        priority: parseInt($('#q-pri').value || '70', 10),
+        is_key: $('#q-key').checked,
+      };
+      if (!body.question) return toast('请填写问题', 'warn');
+      try {
+        if (isEdit) await api('/questions/' + q.id, { method: 'PATCH', body: body });
+        else await api('/products/' + p.id + '/questions', { method: 'POST', body: body });
+        toast(isEdit ? '已保存' : '已添加');
+        closeModal();
+        render();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  }
+
   async function viewProduct(id) {
-    const p = await api('/products/' + id);
+    const res = await Promise.all([api('/products/' + id), api('/products/' + id + '/questions')]);
+    const p = res[0], qres = res[1];
     const groups = {};
     META.categories.forEach((c) => { groups[c.category] = []; });
     p.params.forEach((prm) => {
@@ -362,6 +453,7 @@
           '<button class="btn btn-sm btn-primary" id="btn-add-evidence">添加</button>' +
         '</div>' +
       '</section>' +
+      qSectionHtml(qres) +
       '<section class="card">' +
         '<div class="cat-head"><h3>审核记录</h3></div>' +
         (p.audits.length ? '<ul class="audit-list">' + p.audits.map((a) =>
@@ -370,10 +462,10 @@
           : '<p class="muted small">暂无审核记录</p>') +
       '</section>';
 
-    bindDetail(p);
+    bindDetail(p, qres);
   }
 
-  function bindDetail(p) {
+  function bindDetail(p, qres) {
     $$('[data-act]', $('#app')).forEach((btn) => btn.addEventListener('click', async () => {
       try {
         await api('/products/' + p.id + '/audit', { method: 'POST', body: { action: btn.dataset.act } });
@@ -477,6 +569,46 @@
         render();
       } catch (e) { toast(e.message, 'err'); }
     }));
+
+    // 用户问题挖掘（模块二）
+    const mineBtn = $('#btn-mine');
+    if (mineBtn) mineBtn.addEventListener('click', async () => {
+      mineBtn.disabled = true;
+      try {
+        const r = await api('/products/' + p.id + '/questions/generate', { method: 'POST', body: {} });
+        pollJob(r.job_id, '#mine-live');
+      } catch (e) { toast(e.message, 'err'); }
+      setTimeout(() => { mineBtn.disabled = false; }, 3000);
+    });
+    const addQBtm = $('#btn-add-question');
+    if (addQBtm) addQBtm.addEventListener('click', () => openQuestionModal(p, null));
+    const clearQBtm = $('#btn-clear-questions');
+    if (clearQBtm) clearQBtm.addEventListener('click', async () => {
+      if (!confirm('确认清空本商品的全部用户问题？（不可恢复）')) return;
+      try { await api('/products/' + p.id + '/questions', { method: 'DELETE' }); toast('已清空'); render(); }
+      catch (e) { toast(e.message, 'err'); }
+    });
+    $$('.q-item', $('#app')).forEach((row) => {
+      const q = (qres.questions || []).find((x) => x.id === Number(row.dataset.qid));
+      if (!q) return;
+      const chk = $('.chk-qkey', row);
+      if (chk) chk.addEventListener('change', async (ev) => {
+        const on = ev.target.checked;
+        try {
+          await api('/questions/' + q.id, { method: 'PATCH', body: { is_key: on } });
+          toast(on ? '已设为重点问题' : '已取消重点');
+          render();
+        } catch (e) { toast(e.message, 'err'); ev.target.checked = !on; }
+      });
+      const btnEdit = $('.btn-qedit', row);
+      if (btnEdit) btnEdit.addEventListener('click', () => openQuestionModal(p, q));
+      const btnDel = $('.btn-qdel', row);
+      if (btnDel) btnDel.addEventListener('click', async () => {
+        if (!confirm('删除问题「' + q.question + '」？')) return;
+        try { await api('/questions/' + q.id, { method: 'DELETE' }); render(); }
+        catch (e) { toast(e.message, 'err'); }
+      });
+    });
   }
 
   /* ---------------- 任务页 ---------------- */
@@ -491,7 +623,7 @@
         '<div class="card job-card">' +
           '<div class="job-card-head">' +
             '<span class="badge job-' + j.status + '">' + (JOB_LABEL[j.status] || j.status) + '</span>' +
-            '<span class="job-title">#' + j.id + ' · ' + esc(j.input_type) + ' · ' + esc(j.input_summary) + '</span>' +
+            '<span class="job-title">#' + j.id + ' · ' + esc(JOB_TYPE_LABEL[j.input_type] || j.input_type) + ' · ' + esc(j.input_summary) + '</span>' +
             '<span class="muted small">' + fmtTime(j.created_at) + '</span>' +
             (j.product_id ? '<a class="small" href="#/products/' + j.product_id + '">查看商品 #' + j.product_id + '</a>' : '') +
           '</div>' +
@@ -499,6 +631,57 @@
         '</div>').join('') + '</div>'
         : '<div class="empty-card">暂无采集任务</div>');
     $('#btn-refresh-jobs').addEventListener('click', render);
+  }
+
+  /* ---------------- 用户问题库（模块二） ---------------- */
+  async function viewQuestions() {
+    const res = await Promise.all([api('/stats'), api('/questions')]);
+    const stats = res[0], all = res[1];
+    const intents = META.question_intents || [];
+    const counts = {};
+    all.forEach((q) => { counts[q.intent] = (counts[q.intent] || 0) + 1; });
+    const filtered = all.filter((q) =>
+      (!QQ_FILTER.intent || q.intent === QQ_FILTER.intent) && (!QQ_FILTER.keyOnly || q.is_key));
+    const keyList = filtered.filter((q) => q.is_key);
+    const otherList = filtered.filter((q) => !q.is_key);
+    const covered = intents.filter((i) => counts[i]).length;
+    const prods = new Set(all.map((q) => q.product_id)).size;
+
+    const row = (q) =>
+      '<div class="q-item' + (q.is_key ? ' is-key' : '') + '">' +
+        '<a class="small qrow-prod" href="#/products/' + q.product_id + '" title="' + esc(q.product_name || '') + '">' + esc(q.product_name || ('#' + q.product_id)) + '</a>' +
+        '<span class="q-intent">' + esc(q.intent) + '</span>' +
+        '<span class="q-text">' + esc(q.question) + '</span>' +
+        '<span class="q-adv muted small">' + (q.advantage ? '契合：' + esc(q.advantage) : '') + '</span>' +
+        '<span class="q-score">' + (q.priority || 0) + '</span>' +
+      '</div>';
+
+    $('#app').innerHTML =
+      '<header class="page-head">' +
+        '<div><h1>用户问题库</h1><p class="muted">消费者会问 AI 的问题（按购买意图分类）· 第一轮 30~50 个候选，选出 5~10 个最匹配产品优势的重点问题</p></div>' +
+        '<a class="btn" href="#/products">去商品知识库挖掘 →</a>' +
+      '</header>' +
+      '<section class="stats-grid">' +
+        '<div class="stat"><div class="stat-num">' + all.length + '</div><div class="stat-label">问题总数</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (stats.questions_key || 0) + '</div><div class="stat-label">重点问题（5~10）</div></div>' +
+        '<div class="stat"><div class="stat-num">' + covered + '/' + intents.length + '</div><div class="stat-label">覆盖意图</div></div>' +
+        '<div class="stat"><div class="stat-num">' + prods + '</div><div class="stat-label">涉及商品</div></div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="q-filters">' +
+          '<select id="qq-intent"><option value="">全部意图（' + all.length + '）</option>' +
+            intents.map((i) => '<option value="' + esc(i) + '"' + (QQ_FILTER.intent === i ? ' selected' : '') + '>' + esc(i) + '（' + (counts[i] || 0) + '）</option>').join('') +
+          '</select>' +
+          '<label class="q-check"><input type="checkbox" id="qq-keyonly"' + (QQ_FILTER.keyOnly ? ' checked' : '') + '> 仅看重点问题</label>' +
+          '<span class="muted small">当前显示 ' + filtered.length + ' 个</span>' +
+        '</div>' +
+        (filtered.length ?
+          (keyList.length ? '<div class="qkey-block"><div class="qkey-title">★ 重点问题（' + keyList.length + ' 个）</div>' + keyList.map(row).join('') + '</div>' : '') +
+          (otherList.length ? '<div class="q-all-title muted small">其他候选问题（' + otherList.length + ' 个）</div>' + otherList.map(row).join('') : '')
+          : '<div class="q-empty muted small">' + (all.length ? '当前筛选条件下没有问题' : '问题库还是空的。去「商品知识库」打开一个商品，点「AI 挖掘问题」生成。') + '</div>') +
+      '</section>';
+    $('#qq-intent').addEventListener('change', (e) => { QQ_FILTER.intent = e.target.value; render(); });
+    $('#qq-keyonly').addEventListener('change', (e) => { QQ_FILTER.keyOnly = e.target.checked; render(); });
   }
 
   window.addEventListener('hashchange', render);

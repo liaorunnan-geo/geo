@@ -60,3 +60,21 @@ class CollectRequest(BaseModel):
 class AuditRequest(BaseModel):
     action: str  # submit | approve | reject | reset
     detail: str = ""
+
+
+class QuestionCreate(BaseModel):
+    intent: str = "选购"
+    question: str
+    advantage: str = ""
+    rationale: str = ""
+    priority: int = 60
+    is_key: bool = False
+
+
+class QuestionUpdate(BaseModel):
+    intent: Optional[str] = None
+    question: Optional[str] = None
+    advantage: Optional[str] = None
+    rationale: Optional[str] = None
+    priority: Optional[int] = None
+    is_key: Optional[bool] = None
