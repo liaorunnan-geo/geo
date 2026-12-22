@@ -108,3 +108,21 @@ class ContentReviewRequest(BaseModel):
     action: str                 # approve 通过 / reject 驳回 / resubmit 重新提交审核
     reviewer: str = ""
     note: str = ""
+
+
+class PublishCreate(BaseModel):
+    platform: str = ""          # 留空默认文章原平台
+    account: str = ""
+
+
+class PublishClaim(BaseModel):
+    worker: str = ""
+
+
+class PublishResult(BaseModel):
+    status: str                 # published 已发布 / draft_saved 已存草稿 / failed 失败
+    url: str = ""
+    post_id: str = ""
+    note: str = ""
+    worker: str = ""
+    evidence: Optional[list] = None

@@ -22,6 +22,15 @@
   const ART_STATUS_LABEL = { pending_review: '待人工审核', approved: '审核通过', rejected: '已驳回', draft: '待人工审核' };
   const ART_STATUS_BADGE = { pending_review: 'pending_review', approved: 'approved', rejected: 'rejected', draft: 'draft' };
   const REVIEW_ACTION_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', resubmit: '重新提交审核' };
+  /* 模块六：发布中心 */
+  const PUB_FILTER = { status: '' };
+  const PUB_STATUS_LABEL = { queued: '待发布', processing: '发布中', published: '已发布', draft_saved: '已存草稿', failed: '发布失败', canceled: '已取消' };
+  const PUB_STATUS_BADGE = { queued: 'pending_review', processing: 'pending_review', published: 'approved', draft_saved: 'draft', failed: 'rejected', canceled: 'draft' };
+  const PLAN_ACTION_LABEL = {
+    open_browser_tab: '打开平台创作页', ensure_login: '确认登录态', choose_channel: '选择发布类型',
+    fill_title: '填写标题', fill_body: '填写正文', fill_tags: '填写标签/话题', attach_cover: '封面/配图建议',
+    preview_check: '预览核对', submit_publish: '提交发布（需人工确认）', verify_result: '验证发布结果', report_result: '回填发布结果',
+  };
 
   let META = null;
 
@@ -87,6 +96,7 @@
     else if (h.indexOf('questions') === 0) ctx = { name: 'questions' };
     else if (h.indexOf('ai-analysis') === 0) ctx = { name: 'ai-analysis' };
     else if (h.indexOf('content') === 0) ctx = { name: 'content' };
+    else if (h.indexOf('publish') === 0) ctx = { name: 'publish' };
     $$('.nav-item').forEach((a) =>
       a.classList.toggle('active', a.dataset.nav === (ctx.name === 'product' ? 'products' : ctx.name)));
     try {
@@ -95,6 +105,7 @@
       else if (ctx.name === 'questions') await viewQuestions();
       else if (ctx.name === 'ai-analysis') await viewAiAnalysis();
       else if (ctx.name === 'content') await viewContent();
+      else if (ctx.name === 'publish') await viewPublish();
       else await viewProducts();
     } catch (e) {
       $('#app').innerHTML = '<div class="empty-card">加载失败：' + esc(e.message) + '</div>';
@@ -133,6 +144,7 @@
         '<div class="stat"><div class="stat-num">' + (s.questions_total || 0) + '</div><div class="stat-label">用户问题（重点 ' + (s.questions_key || 0) + '）</div></div>' +
         '<div class="stat"><div class="stat-num">' + (s.ai_runs_total || 0) + '</div><div class="stat-label">AI 推荐分析</div></div>' +
         '<div class="stat"><div class="stat-num">' + (s.articles_total || 0) + '</div><div class="stat-label">内容文章</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (s.publications_published || 0) + ' / ' + (s.publications_total || 0) + '</div><div class="stat-label">发布（已发布/任务）</div></div>' +
       '</section>' +
       '<section class="card collect-card">' +
         '<div class="collect-head"><h2>信息采集</h2>' +
@@ -1234,6 +1246,7 @@
         '<div class="art-ops">' +
           (status === 'pending_review' ? '<button class="btn btn-sm btn-primary btn-review-article">人工审核</button>' : '') +
           (status === 'rejected' ? '<button class="btn btn-sm btn-primary btn-resubmit-article">重新提交审核</button>' : '') +
+          (status === 'approved' ? '<button class="btn btn-sm btn-primary btn-gopublish-article">去发布</button>' : '') +
           '<button class="btn btn-sm btn-edit-article">编辑</button>' +
           '<button class="btn btn-sm btn-regen-article">重新生成</button>' +
           '<button class="btn btn-sm btn-copy-article">复制</button>' +
@@ -1292,6 +1305,7 @@
       if (!a) return;
       const q = (sel) => $(sel, card);
       if (q('.btn-review-article')) q('.btn-review-article').addEventListener('click', () => openReviewModal(a));
+      if (q('.btn-gopublish-article')) q('.btn-gopublish-article').addEventListener('click', () => { location.hash = '#/publish'; });
       if (q('.btn-resubmit-article')) q('.btn-resubmit-article').addEventListener('click', async () => {
         try {
           await api('/content/articles/' + a.id + '/review', {
@@ -1482,6 +1496,245 @@
     });
 
     bindArticleActions(articles);
+  }
+
+  /* ---------------- 发布中心（模块六：发布主Agent → 浏览器发布子Agent） ---------------- */
+  function pubBadge(status) {
+    const s = status || 'queued';
+    return '<span class="badge ' + (PUB_STATUS_BADGE[s] || 'draft') + '">' + (PUB_STATUS_LABEL[s] || s) + '</span>';
+  }
+
+  function pubPackageText(p) {
+    const pkg = p.package || {};
+    const prefix = pkg.hashtag_prefix || '';
+    const tags = (pkg.tags || []).map((t) => prefix + t).join(' ');
+    return (pkg.title_platform || pkg.title || '') + '\n\n' + (pkg.body || '') + (tags ? '\n\n' + tags : '');
+  }
+
+  function openPublishModal(a) {
+    const platforms = META.platforms || [];
+    const opts = platforms.map((p) =>
+      '<option value="' + esc(p.key) + '"' + (p.key === a.platform ? ' selected' : '') + '>' + esc(p.name) + (p.key === a.platform ? '（文章原平台）' : '') + '</option>').join('');
+    openModal(
+      '<h3>生成发布任务 · 文章 #' + a.id + '</h3>' +
+      '<div class="review-brief">' +
+        '<div class="review-title">' + esc(a.title) + '</div>' +
+        '<div class="muted small">' + esc(a.platform_label) + ' · ' + esc(a.persona_label) + ' · ' + a.word_count + ' 字 · 人工审核已通过</div>' +
+        '<div class="art-ok-line" style="margin-top:6px">发布主 Agent 将：① 发布前检查 → ② 组装发布包 → ③ 浏览器发布子Agent 自动检索技能库选平台技能并生成操作计划；随后由本机 Chrome 的浏览器发布子Agent执行，公开发布前会再次向你确认。</div>' +
+      '</div>' +
+      '<div class="form-grid" style="grid-template-columns:1fr;margin-top:12px">' +
+        '<label>目标平台<select id="pub-platform">' + opts + '</select></label>' +
+        '<label>目标账号 / 备注（可选）<input id="pub-account" placeholder="例如：美的官方号；备注仅作发布记录，不参与登录"></label>' +
+      '</div>' +
+      '<div class="modal-actions">' +
+        '<button class="btn" id="pub-cancel">取消</button>' +
+        '<button class="btn btn-primary" id="pub-create">生成发布任务</button>' +
+      '</div>');
+    const m = $('.modal');
+    if (m) m.classList.add('modal-wide');
+    $('#pub-cancel').addEventListener('click', closeModal);
+    $('#pub-create').addEventListener('click', async () => {
+      const platform = $('#pub-platform').value;
+      const account = ($('#pub-account').value || '').trim();
+      const btn = $('#pub-create');
+      btn.disabled = true; btn.textContent = '发布主Agent 编排中…';
+      try {
+        const p = await api('/content/articles/' + a.id + '/publish', { method: 'POST', body: { platform: platform, account: account } });
+        toast('发布任务 #' + p.id + ' 已生成：浏览器技能「' + p.skill_name + '」，等待浏览器发布子Agent执行');
+        closeModal();
+        render();
+      } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '生成发布任务'; }
+    });
+  }
+
+  function publicationCard(p, idx) {
+    const meta = p.meta || {};
+    const plan = p.plan || [];
+    const pre = p.preflight || {};
+    const pkg = p.package || {};
+    const orch = meta.orchestration || {};
+    const steps = orch.steps || [];
+    const checks = pre.checks || [];
+    const warns = checks.filter((c) => c.status === 'warn').length;
+    const canCancel = p.status === 'queued';
+    const canRetry = p.status === 'failed' || p.status === 'canceled';
+    const canCopyPrompt = p.status === 'queued';
+    return '<div class="card pub-card" data-pid="' + p.id + '">' +
+      '<div class="art-head">' +
+        '<span class="plat-badge plat-' + esc(p.platform) + '">' + esc(p.platform_label) + '</span>' +
+        pubBadge(p.status) +
+        '<span class="skill-chip">浏览器技能：' + esc(p.skill_name || '-') + '</span>' +
+        (p.account ? '<span class="tag-soft">账号/备注：' + esc(p.account) + '</span>' : '') +
+        '<span class="muted small art-id">任务 #' + p.id + ' · 文章 #' + p.article_id + ' · ' + fmtTime(p.created_at) + '</span>' +
+      '</div>' +
+      '<div class="art-title-row">' +
+        '<h4 class="art-title">' + esc(p.article_title || pkg.title || '') + '</h4>' +
+        '<div class="art-ops">' +
+          (canCopyPrompt ? '<button class="btn btn-sm btn-primary btn-copy-prompt">复制给浏览器子Agent</button>' : '') +
+          '<button class="btn btn-sm btn-copy-pkg">复制发布包</button>' +
+          (canCancel ? '<button class="btn btn-sm btn-danger-ghost btn-cancel-pub">取消任务</button>' : '') +
+          (canRetry ? '<button class="btn btn-sm btn-retry-pub">重新发布</button>' : '') +
+        '</div>' +
+      '</div>' +
+      (pkg.title_platform && pkg.title_platform !== pkg.title
+        ? '<div class="art-summary muted small">发布标题（平台版）：' + esc(pkg.title_platform) + '</div>' : '') +
+      '<div class="art-foot small">' +
+        '<span class="' + (warns ? 'art-warn-flag' : 'art-ok-flag') + '">发布前检查：' + esc(pre.summary || '-') + '</span>' +
+        (pkg.body_chars ? '<span class="muted"> · 发布包：标题 ' + esc(String(pkg.title_platform ? pkg.title_platform.length : (pkg.title_chars || 0))) + ' 字 / 正文 ' + esc(String(pkg.body_chars)) + ' 字 / 标签 ' + (pkg.tags || []).length + ' 个</span>' : '') +
+        (p.url ? '<span class="muted"> · 链接：<a href="' + esc(p.url) + '" target="_blank" rel="noopener">' + esc(p.url) + '</a></span>' : '') +
+        (p.post_id ? '<span class="muted"> · 作品ID：' + esc(p.post_id) + '</span>' : '') +
+        (p.result_note ? '<span class="muted"> · 备注：' + esc(p.result_note) + '</span>' : '') +
+        (p.worker ? '<span class="muted"> · 执行者：' + esc(p.worker) + '</span>' : '') +
+      '</div>' +
+      (p.status === 'queued'
+        ? '<div class="pub-wait">等待「浏览器发布子Agent」领取：由本机 Chrome 按下方计划操作；点「复制给浏览器子Agent」可把任务指令交给 WorkBuddy 子Agent。发布前必须经你确认（未确认只能存草稿）。</div>'
+        : '') +
+      (p.status === 'processing'
+        ? '<div class="pub-wait processing">浏览器发布子Agent 执行中' + (p.worker ? '（' + esc(p.worker) + '）' : '') + '：发布前请确认' + (p.claimed_at ? ' · 领取于 ' + fmtTime(p.claimed_at) : '') + '</div>'
+        : '') +
+      '<details class="art-details"' + (idx === 0 ? ' open' : '') + '>' +
+        '<summary>发布前检查 / 发布包 / 浏览器操作计划 / 编排链路</summary>' +
+        '<div class="pub-brief">' +
+          (checks.length
+            ? '<div class="art-block"><div class="ai-block-title">发布前检查（' + esc(pre.summary || '') + '）</div><ul class="preflight-list">' +
+              checks.map((c) => '<li class="' + (c.status === 'warn' ? 'warn' : 'pass') + '"><span class="pf-dot">' + (c.status === 'warn' ? '!' : '✓') + '</span><b>' + esc(c.item) + '</b>：' + esc(c.detail) + '</li>').join('') +
+              '</ul></div>'
+            : '') +
+          (pkg.title_platform || pkg.body
+            ? '<div class="art-block"><div class="ai-block-title">发布包（待发布内容）</div>' +
+              '<div class="pub-pkg"><div class="pub-pkg-title">标题：' + esc(pkg.title_platform || pkg.title || '') + '</div>' +
+              (pkg.title_platform && pkg.title_platform !== pkg.title ? '<div class="muted small">原标题：' + esc(pkg.title || '') + '（按平台上限自动截短）</div>' : '') +
+              '<div class="pub-pkg-tags">' + (pkg.tags || []).map((t) => '<span class="tag-chip">' + esc((pkg.hashtag_prefix || '') + t) + '</span>').join('') + '</div>' +
+              '<div class="art-body">' + esc(pkg.body || '') + '</div>' +
+              (pkg.cover_text ? '<div class="muted small" style="margin-top:6px">封面/配图建议：' + esc(pkg.cover_text) + '</div>' : '') +
+              '</div></div>'
+            : '') +
+          (plan.length
+            ? '<div class="art-block"><div class="ai-block-title">浏览器发布子Agent 操作计划（' + plan.length + ' 步，随任务下发）</div><ol class="plan-list">' +
+              plan.map((st) => '<li class="plan-step' + (st.confirm_required ? ' plan-confirm' : '') + '"><span class="plan-no">' + esc(String(st.order)) + '</span><div><b>' + esc(st.action_label || PLAN_ACTION_LABEL[st.action] || st.action) + '</b>' +
+                (st.target ? ' <span class="tag-soft">' + esc(st.target) + '</span>' : '') +
+                (st.confirm_required ? ' <span class="confirm-flag">需人工确认</span>' : '') +
+                '<div class="muted small">' + esc(st.detail || '') + '</div>' +
+                ((typeof st.value === 'string' && st.value && st.value.length <= 100) ? '<div class="plan-val">' + esc(st.value) + '</div>' : '') +
+                (Array.isArray(st.value) ? '<div class="plan-val">' + esc(st.value.join(' / ')) + '</div>' : '') +
+                '</div></li>').join('') + '</ol></div>'
+            : '') +
+          (steps.length
+            ? '<div class="art-block"><div class="ai-block-title">发布主 Agent 编排链路（' + esc((orch.orchestrator || {}).name || 'GEO 发布主 Agent') + '）</div><ol class="orch-steps">' +
+              steps.map((st) => '<li class="orch-step"><span class="step-ord">' + esc(String(st.order)) + '</span><div class="step-main"><div><b>' + esc((st.agent || {}).name || '') + '</b> → <span class="skill-chip">' + esc((st.skill || {}).name || '') + ' v' + esc((st.skill || {}).version || '1.0') + '</span><span class="skill-score">匹配 ' + esc(String((st.skill || {}).score)) + '</span><span class="muted small"> · ' + esc(String(st.duration_ms)) + 'ms</span></div><div class="muted small">' + esc(st.summary || '') + '</div></div></li>').join('') +
+              '</ol></div>'
+            : '') +
+          ((p.evidence || []).length
+            ? '<div class="art-block"><div class="ai-block-title">发布证据 / 回填</div><ul class="preflight-list">' +
+              p.evidence.map((e) => '<li class="pass"><span class="pf-dot">✓</span><b>' + esc(e.type || 'note') + '</b>：' + esc(e.value || '') + '</li>').join('') +
+              '</ul></div>'
+            : '') +
+        '</div>' +
+      '</details>' +
+    '</div>';
+  }
+
+  function bindPublicationActions(tasks) {
+    $$('.pub-card', $('#app')).forEach((card) => {
+      const p = tasks.find((x) => x.id === Number(card.dataset.pid));
+      if (!p) return;
+      const q = (sel) => $(sel, card);
+      q('.btn-copy-pkg').addEventListener('click', async () => {
+        const ok = await copyText(pubPackageText(p));
+        toast(ok ? '已复制发布包（平台版标题 + 正文 + 标签）' : '复制失败，请展开手动复制', ok ? 'ok' : 'err');
+      });
+      if (q('.btn-copy-prompt')) q('.btn-copy-prompt').addEventListener('click', async () => {
+        const base = location.origin;
+        const entry = (((p.meta || {}).platform_meta || {}).entry_url) || '';
+        const prompt = [
+          '你是 GEO「浏览器发布子Agent」。请先加载 workbuddy-browser-use 浏览器技能并遵守其安全规则，再执行发布任务 #' + p.id + '：',
+          '1) 调用 API 领取任务：POST ' + base + '/api/publish/tasks/' + p.id + '/claim  body: {"worker":"workbuddy-browser-subagent"}（返回发布包 package、浏览器技能 browser_skill、操作计划 plan、预检 preflight）；',
+          '2) 按返回的浏览器技能「' + (p.skill_name || p.skill_id) + '」与操作计划，在本机 Chrome（复用已登录会话）打开 ' + entry + ' 填写发布包内容；',
+          '3) 未登录请暂停让我本人登录，不得代填验证码；对外点击「发布」前必须向我展示平台/账号/标题/预检提醒并取得我的明确确认，未确认则保存草稿（draft_saved）；',
+          '4) 完成后回填：POST ' + base + '/api/publish/tasks/' + p.id + '/result  body: {"status":"published|draft_saved|failed","url":"","post_id":"","note":"","worker":"workbuddy-browser-subagent","evidence":[]}。',
+        ].join('\n');
+        const ok = await copyText(prompt);
+        toast(ok ? '已复制浏览器发布子Agent 执行指令（含任务 #' + p.id + '）' : '复制失败', ok ? 'ok' : 'err');
+      });
+      if (q('.btn-cancel-pub')) q('.btn-cancel-pub').addEventListener('click', async () => {
+        if (!confirm('取消发布任务 #' + p.id + '？')) return;
+        try { await api('/publish/tasks/' + p.id + '/cancel', { method: 'POST', body: {} }); toast('已取消发布任务'); render(); }
+        catch (e) { toast(e.message, 'err'); }
+      });
+      if (q('.btn-retry-pub')) q('.btn-retry-pub').addEventListener('click', async () => {
+        try {
+          const r = await api('/content/articles/' + p.article_id + '/publish', { method: 'POST', body: { platform: p.platform, account: p.account || '' } });
+          toast('已重新生成发布任务 #' + r.id + '（技能：' + r.skill_name + '）');
+          render();
+        } catch (e) { toast(e.message, 'err'); }
+      });
+    });
+  }
+
+  async function viewPublish() {
+    const res = await Promise.all([
+      api('/content/articles?status=approved'),
+      api('/publish/tasks'),
+      api('/publish/summary'),
+    ]);
+    const articles = res[0], tasks = res[1], summary = res[2] || {};
+    const platforms = META.platforms || [];
+    const filtered = tasks.filter((p) => !PUB_FILTER.status || p.status === PUB_FILTER.status);
+    const statusOpts = [['', '全部状态'], ['queued', '待发布'], ['processing', '发布中'], ['published', '已发布'], ['draft_saved', '已存草稿'], ['failed', '发布失败'], ['canceled', '已取消']]
+      .map(([v, label]) => '<option value="' + v + '"' + (PUB_FILTER.status === v ? ' selected' : '') + '>' + label + '</option>').join('');
+
+    const approvedHtml = articles.length ? articles.map((a) => {
+      const curReview = (a.meta || {}).review || {};
+      return '<div class="pub-approved" data-aid="' + a.id + '">' +
+        '<div class="pub-approved-main">' +
+          '<span class="plat-badge plat-' + esc(a.platform) + '">' + esc(a.platform_label) + '</span>' +
+          '<span class="persona-chip">' + esc(a.persona_label) + '</span>' +
+          '<b>' + esc(a.title) + '</b>' +
+          '<span class="muted small">' + a.word_count + ' 字 · #' + a.id + (curReview.reviewer ? ' · 审核：' + esc(curReview.reviewer) : '') + '</span>' +
+        '</div>' +
+        '<button class="btn btn-primary btn-sm btn-create-pub" data-aid="' + a.id + '">生成发布任务</button>' +
+      '</div>';
+    }).join('') : '<div class="empty-card">暂无「审核通过」的文章。请先到 <a href="#/content">内容生产</a> 完成人工审核并通过，文章才可进入发布中心。</div>';
+
+    const pipeline = ['① 发布前检查', '② 发布包组装', '③ 浏览器发布子Agent（选平台技能）', '④ 人工确认发布', '⑤ 结果回填'];
+    const pipelineHtml = pipeline.map((s, i) => (i ? '<span class="arr">→</span>' : '') + '<span class="pipe-node' + (i === 3 ? ' pipe-human' : '') + '">' + s + '</span>').join('');
+
+    $('#app').innerHTML =
+      '<header class="page-head">' +
+        '<div><h1>发布中心 · 浏览器发布子Agent</h1>' +
+        '<p class="muted">仅「人工审核通过」的文章可发布：发布主 Agent 编排（发布前检查 → 发布包组装 → 浏览器发布子Agent 自动选平台技能与操作计划）→ 本机 Chrome 浏览器子Agent 执行 → 人工确认公开发布 → 结果回填</p></div>' +
+      '</header>' +
+      '<section class="stats-grid">' +
+        '<div class="stat"><div class="stat-num">' + (summary.total || 0) + '</div><div class="stat-label">发布任务总数</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#b45309">' + (summary.queued || 0) + '</div><div class="stat-label">待发布（等浏览器子Agent）</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#2563eb">' + (summary.processing || 0) + '</div><div class="stat-label">发布中</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#15803d">' + (summary.published || 0) + '</div><div class="stat-label">已发布</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (summary.draft_saved || 0) + '</div><div class="stat-label">已存草稿</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#b91c1c">' + (summary.failed || 0) + '</div><div class="stat-label">发布失败</div></div>' +
+      '</section>' +
+      '<section class="card studio">' +
+        '<div class="cat-head"><h3>发布工作流（发布主 Agent 编排）</h3><span class="muted small">浏览器控制统一走 WorkBuddy 浏览器技能（Chrome 复用本机登录态）；对外发布前必须人工确认</span></div>' +
+        '<div class="orch-pipeline">' + pipelineHtml + '</div>' +
+        '<div class="muted small">技能库共 34 个技能（生成 23 + 发布 11）：浏览器发布子Agent 候选 7 个平台技能 + 存草稿兜底；平台入口：' +
+          platforms.map((p) => '<span class="tag-soft">' + esc(p.name) + '</span>').join(' ') + '</div>' +
+      '</section>' +
+      '<section>' +
+        '<div class="section-head"><h2>可发布文章（人工审核通过）</h2><span class="muted small">共 ' + articles.length + ' 篇</span></div>' +
+        '<div class="card pub-approved-list">' + approvedHtml + '</div>' +
+      '</section>' +
+      '<section>' +
+        '<div class="section-head"><h2>发布任务队列</h2><span class="muted small">共 ' + tasks.length + ' 条' + (filtered.length !== tasks.length ? ' · 当前显示 ' + filtered.length + ' 条' : '') + '</span></div>' +
+        '<div class="content-filters"><select id="pub-filter-status">' + statusOpts + '</select><span class="muted small">待发布任务由浏览器发布子Agent 领取（POST /api/publish/tasks/{id}/claim）并回填结果（POST /api/publish/tasks/{id}/result）</span></div>' +
+        (filtered.length ? filtered.map((p, i) => publicationCard(p, i)).join('')
+          : '<div class="empty-card">' + (tasks.length ? '当前筛选条件下没有发布任务。' : '还没有发布任务。在上方选择一篇「审核通过」的文章，点击「生成发布任务」→ 发布主Agent 生成发布包、浏览器技能与操作计划。') + '</div>') +
+      '</section>';
+
+    $$('.btn-create-pub', $('#app')).forEach((btn) => btn.addEventListener('click', () => {
+      const a = articles.find((x) => x.id === Number(btn.dataset.aid));
+      if (a) openPublishModal(a);
+    }));
+    $('#pub-filter-status').addEventListener('change', (e) => { PUB_FILTER.status = e.target.value; render(); });
+    bindPublicationActions(tasks);
   }
 
   window.addEventListener('hashchange', render);

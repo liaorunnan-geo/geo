@@ -160,6 +160,7 @@ class ContentArticle(Base):
 
     product = relationship("Product", back_populates="articles")
     reviews = relationship("ContentReview", back_populates="article", cascade="all, delete-orphan")
+    publications = relationship("ContentPublication", back_populates="article", cascade="all, delete-orphan")
 
 
 class ContentReview(Base):
@@ -174,3 +175,32 @@ class ContentReview(Base):
     created_at = Column(DateTime, default=utcnow)
 
     article = relationship("ContentArticle", back_populates="reviews")
+
+
+class ContentPublication(Base):
+    """发布任务（模块六）：审核通过的文章 → 发布主Agent 预检/组包/选平台技能 → 浏览器发布子Agent 执行 → 回填结果。"""
+    __tablename__ = "content_publications"
+
+    id = Column(Integer, primary_key=True)
+    article_id = Column(Integer, ForeignKey("content_articles.id", ondelete="CASCADE"), index=True, nullable=False)
+    platform = Column(String(64), nullable=False)           # 目标平台 key
+    platform_label = Column(String(64), default="")
+    account = Column(String(128), default="")               # 目标账号/备注
+    # queued 待发布 / processing 发布中 / published 已发布 / draft_saved 已存草稿 / failed 失败 / canceled 已取消
+    status = Column(String(32), default="queued", index=True)
+    skill_id = Column(String(64), default="")               # 选中的浏览器发布技能
+    skill_name = Column(String(128), default="")
+    preflight_json = Column(Text, default="{}")             # 预检结果 {checks, passed, ...}
+    plan_json = Column(Text, default="[]")                  # 浏览器操作计划（给浏览器发布子Agent）
+    meta_json = Column(Text, default="{}")                  # 发布包、编排记录、结果回填信息
+    url = Column(String(1024), default="")                  # 发布后的作品链接
+    post_id = Column(String(128), default="")               # 平台作品 ID
+    result_note = Column(Text, default="")
+    evidence_json = Column(Text, default="[]")              # 发布证据 [{type, value}]
+    worker = Column(String(128), default="")                # 执行者（浏览器发布子Agent标识）
+    claimed_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    article = relationship("ContentArticle", back_populates="publications")

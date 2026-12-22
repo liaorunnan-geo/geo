@@ -19,13 +19,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
-from .agent import ai_analyzer, content_writer, orchestrator, pipeline, question_miner, skills
+from .agent import ai_analyzer, content_writer, orchestrator, pipeline, publish_orchestrator, question_miner, skills
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
     AiAnalysisRun,
     AuditLog,
     CollectionJob,
     ContentArticle,
+    ContentPublication,
     ContentReview,
     Product,
     ProductEvidence,
@@ -34,7 +35,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.4.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.5.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -92,7 +93,8 @@ def info():
         "version": APP_VERSION,
         "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
                       "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",
-                      "/api/content/review-queue", "/api/content/skills", "/api/stats"],
+                      "/api/content/review-queue", "/api/content/skills",
+                      "/api/publish/tasks", "/api/publish/summary", "/api/stats"],
     }
 
 
@@ -818,6 +820,19 @@ def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(
     # 审核通过/驳回后若修改了内容 → 自动重新进入「待人工审核」队列，不能绕过审核
     if changed and a.status in ("approved", "rejected"):
         _enter_review_queue(db, a, "系统", "内容修改后自动重新提交人工审核", action="resubmit")
+        # 内容变化后待发布任务失效：自动取消，避免浏览器子Agent 发布旧稿
+        now_c = utcnow()
+        pubs = (db.query(ContentPublication)
+                .filter(ContentPublication.article_id == a.id, ContentPublication.status == "queued").all())
+        for pub in pubs:
+            pub.status = "canceled"
+            pub.result_note = "文章内容修改并重新进入人工审核，原发布任务自动取消"
+            pub.finished_at = now_c
+            pm = _j(pub.meta_json, {})
+            be = pm.get("browser_execution") if isinstance(pm.get("browser_execution"), dict) else {}
+            be.update({"status": "canceled", "finished_at": _iso(now_c), "note": pub.result_note})
+            pm["browser_execution"] = be
+            pub.meta_json = json.dumps(pm, ensure_ascii=False)
     db.commit()
     db.refresh(a)
     p = db.get(Product, a.product_id)
@@ -897,8 +912,177 @@ def content_review_queue(db: Session = Depends(get_db)):
 
 @app.get("/api/content/skills")
 def content_skills():
-    """主Agent / 子Agent / 技能库目录（用于说明编排与选技能规则）。"""
+    """主Agent / 子Agent / 技能库目录（含生成与发布两条流水线，用于说明编排与选技能规则）。"""
     return skills.public_catalog()
+
+
+# ---------------------------------------------------------------- 发布中心（模块六：发布主Agent → 浏览器发布子Agent）
+
+def publication_dict(p: ContentPublication) -> dict:
+    art = p.article
+    meta = _j(p.meta_json, {})
+    return {
+        "id": p.id, "article_id": p.article_id,
+        "article_title": art.title if art else "", "article_platform": art.platform if art else "",
+        "platform": p.platform, "platform_label": p.platform_label or "",
+        "account": p.account or "", "status": p.status or "queued",
+        "status_label": publish_orchestrator.KIND_LABELS.get(p.status, p.status),
+        "skill_id": p.skill_id or "", "skill_name": p.skill_name or "",
+        "preflight": _j(p.preflight_json, {}),
+        "plan": _j(p.plan_json, []),
+        "meta": meta,
+        "package": meta.get("package") or {},
+        "url": p.url or "", "post_id": p.post_id or "",
+        "result_note": p.result_note or "", "evidence": _j(p.evidence_json, []),
+        "worker": p.worker or "",
+        "claimed_at": _iso(p.claimed_at), "finished_at": _iso(p.finished_at),
+        "created_at": _iso(p.created_at), "updated_at": _iso(p.updated_at),
+    }
+
+
+def _get_publication_or_404(db: Session, pub_id: int) -> ContentPublication:
+    p = db.get(ContentPublication, pub_id)
+    if not p:
+        raise HTTPException(404, "发布任务不存在")
+    return p
+
+
+@app.post("/api/content/articles/{aid}/publish", status_code=201)
+def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depends(get_db)):
+    """发布主 Agent 生成发布任务：仅人工审核通过的文章可发布；同步完成预检/发布包/技能选择与浏览器计划。"""
+    a = _get_article_or_404(db, aid)
+    if a.status != "approved":
+        cur = {"pending_review": "待人工审核", "rejected": "已驳回"}.get(a.status, a.status)
+        raise HTTPException(400, f"仅人工审核通过（approved）的文章可以发布，当前状态：{cur}；请先到「内容生产」完成人工审核")
+    platform = (body.platform or a.platform or "").strip()
+    if platform not in templates.PLATFORM_MAP:
+        raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+    if platform not in publish_orchestrator.PUBLISH_PLAYBOOKS:
+        raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」暂未配置浏览器发布剧本")
+    existing = (db.query(ContentPublication)
+                .filter(ContentPublication.article_id == a.id, ContentPublication.platform == platform,
+                        ContentPublication.status.in_(["queued", "processing", "published"]))
+                .order_by(ContentPublication.id.desc()).first())
+    if existing:
+        st = publish_orchestrator.KIND_LABELS.get(existing.status, existing.status)
+        raise HTTPException(400, f"该文章在「{existing.platform_label}」已有发布任务 #{existing.id}（{st}），请勿重复创建")
+    account = (body.account or "").strip()[:120]
+    try:
+        data = publish_orchestrator.prepare_publication(a, platform, account)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    pub = ContentPublication(
+        article_id=a.id, platform=platform, platform_label=templates.PLATFORM_MAP[platform]["name"],
+        account=account, status="queued",
+        skill_id=data["skill_id"], skill_name=data["skill_name"],
+        preflight_json=json.dumps(data["preflight"], ensure_ascii=False),
+        plan_json=json.dumps(data["plan"], ensure_ascii=False),
+        meta_json=json.dumps(data["meta"], ensure_ascii=False),
+    )
+    db.add(pub)
+    db.commit()
+    db.refresh(pub)
+    return publication_dict(pub)
+
+
+@app.get("/api/publish/tasks")
+def list_publication_tasks(status: str = "", platform: str = "", article_id: str = "",
+                           db: Session = Depends(get_db)):
+    query = db.query(ContentPublication).order_by(ContentPublication.id.desc())
+    if status:
+        query = query.filter(ContentPublication.status == status)
+    if platform:
+        query = query.filter(ContentPublication.platform == platform)
+    if article_id.strip().isdigit():
+        query = query.filter(ContentPublication.article_id == int(article_id))
+    return [publication_dict(p) for p in query.limit(300).all()]
+
+
+@app.get("/api/publish/tasks/{pub_id}")
+def get_publication_task(pub_id: int, db: Session = Depends(get_db)):
+    return publication_dict(_get_publication_or_404(db, pub_id))
+
+
+@app.post("/api/publish/tasks/{pub_id}/claim")
+def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session = Depends(get_db)):
+    """浏览器发布子Agent 领取任务：queued → processing。"""
+    p = _get_publication_or_404(db, pub_id)
+    if p.status != "queued":
+        st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
+        raise HTTPException(400, f"仅待发布（queued）任务可领取，当前任务 #{p.id} 状态：{st}")
+    now = utcnow()
+    p.status = "processing"
+    p.worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
+    p.claimed_at = now
+    meta = _j(p.meta_json, {})
+    be = meta.get("browser_execution") if isinstance(meta.get("browser_execution"), dict) else {}
+    be.update({"status": "processing", "worker": p.worker, "started_at": _iso(now)})
+    meta["browser_execution"] = be
+    p.meta_json = json.dumps(meta, ensure_ascii=False)
+    db.commit()
+    db.refresh(p)
+    return publication_dict(p)
+
+
+@app.post("/api/publish/tasks/{pub_id}/result")
+def report_publication_result(pub_id: int, body: schemas.PublishResult, db: Session = Depends(get_db)):
+    """浏览器发布子Agent 回填结果：published / draft_saved / failed，由发布结果回填子Agent 校验并落库。"""
+    p = _get_publication_or_404(db, pub_id)
+    if p.status not in ("queued", "processing"):
+        st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
+        raise HTTPException(400, f"仅待发布/发布中的任务可回填结果，当前任务 #{p.id} 状态：{st}")
+    status = (body.status or "").strip()
+    if status not in ("published", "draft_saved", "failed"):
+        raise HTTPException(400, "status 仅支持 published / draft_saved / failed")
+    url, post_id = (body.url or "").strip()[:1024], (body.post_id or "").strip()[:128]
+    note = (body.note or "").strip()[:1000]
+    if status in ("published", "draft_saved") and not (url or note):
+        raise HTTPException(400, "已发布 / 已存草稿请至少提供作品链接 url 或说明 note")
+    if status == "failed" and not note:
+        raise HTTPException(400, "发布失败请填写 note 说明失败原因")
+    try:
+        publish_orchestrator.record_result(p, status, url, post_id, note, (body.worker or "").strip(), body.evidence or [])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    db.commit()
+    db.refresh(p)
+    return publication_dict(p)
+
+
+@app.post("/api/publish/tasks/{pub_id}/cancel")
+def cancel_publication_task(pub_id: int, db: Session = Depends(get_db)):
+    p = _get_publication_or_404(db, pub_id)
+    if p.status != "queued":
+        st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
+        raise HTTPException(400, f"仅待发布（queued）任务可取消，当前状态：{st}")
+    now = utcnow()
+    p.status = "canceled"
+    p.result_note = "人工取消发布任务"
+    p.finished_at = now
+    meta = _j(p.meta_json, {})
+    be = meta.get("browser_execution") if isinstance(meta.get("browser_execution"), dict) else {}
+    be.update({"status": "canceled", "finished_at": _iso(now), "note": p.result_note})
+    meta["browser_execution"] = be
+    p.meta_json = json.dumps(meta, ensure_ascii=False)
+    db.commit()
+    db.refresh(p)
+    return publication_dict(p)
+
+
+@app.get("/api/publish/summary")
+def publish_summary(db: Session = Depends(get_db)):
+    rows = db.execute(select(ContentPublication.status, func.count(ContentPublication.id))
+                      .group_by(ContentPublication.status)).all()
+    counts = {r[0]: r[1] for r in rows}
+    return {
+        "total": sum(counts.values()),
+        "queued": counts.get("queued", 0),
+        "processing": counts.get("processing", 0),
+        "published": counts.get("published", 0),
+        "draft_saved": counts.get("draft_saved", 0),
+        "failed": counts.get("failed", 0),
+        "canceled": counts.get("canceled", 0),
+    }
 
 
 @app.post("/api/content/articles/{aid}/regenerate", status_code=201)
@@ -1041,6 +1225,10 @@ def get_stats(db: Session = Depends(get_db)):
     articles_pending = db.scalar(
         select(func.count(ContentArticle.id)).where(ContentArticle.status == "pending_review")
     ) or 0
+    publications_total = db.scalar(select(func.count(ContentPublication.id))) or 0
+    publications_published = db.scalar(
+        select(func.count(ContentPublication.id)).where(ContentPublication.status == "published")
+    ) or 0
     return {
         "products_total": total_products,
         "products_by_status": by_status,
@@ -1053,4 +1241,6 @@ def get_stats(db: Session = Depends(get_db)):
         "ai_runs_total": ai_runs_total,
         "articles_total": articles_total,
         "articles_pending_review": articles_pending,
+        "publications_total": publications_total,
+        "publications_published": publications_published,
     }

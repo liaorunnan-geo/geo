@@ -14,6 +14,13 @@ ORCHESTRATOR = {
     "role": "编排 7 个子 Agent 按序执行，记录每步子 Agent 的技能选择，汇总产物并提交人工审核",
 }
 
+PUBLISH_ORCHESTRATOR = {
+    "id": "publish_orchestrator",
+    "name": "GEO 发布主 Agent",
+    "version": "1.0",
+    "role": "编排发布前检查 → 发布包组装 → 浏览器发布子 Agent（平台技能选择/操作计划）→ 人工确认 → 发布结果回填",
+}
+
 # ---------------------------------------------------------------- 技能库
 
 SKILLS = [
@@ -168,7 +175,79 @@ SKILLS = [
     },
 ]
 
-SKILL_MAP = {s["id"]: s for s in SKILLS}
+# ---------------------------------------------------------------- 发布技能（模块六：浏览器发布子Agent）
+
+PUBLISH_SKILLS = [
+    {
+        "id": "publish_preflight_check", "name": "发布前检查", "version": "1.0",
+        "stage": "publish_preflight", "agent": "publish_preflight",
+        "description": "校验文章已人工审核通过、标题/正文长度是否符合平台限制、未处理的风险提醒与合规检查项、发布平台与文章原平台是否一致",
+        "keywords": ["发布前检查", "预检", "审核通过", "合规", "风险提醒", "标题", "长度", "平台"],
+    },
+    {
+        "id": "publish_package_build", "name": "发布包组装", "version": "1.0",
+        "stage": "publish_package", "agent": "publish_packager",
+        "description": "按目标平台组装发布包：平台版标题（超长自动截短）、摘要、正文、标签、封面/配图建议",
+        "keywords": ["发布包", "组装", "标题", "正文", "标签", "摘要", "封面"],
+    },
+    {
+        "id": "publish_browser_xiaohongshu", "name": "小红书浏览器图文笔记发布", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 打开小红书创作服务平台发布图文笔记（标题 ≤20 字，正文 ≤1000 字，话题标签）",
+        "keywords": ["小红书", "xiaohongshu", "图文笔记", "笔记", "creator.xiaohongshu.com"],
+    },
+    {
+        "id": "publish_browser_zhihu", "name": "知乎浏览器文章发布", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 打开知乎写文章页发布专栏文章（标题 + 正文 + 话题）",
+        "keywords": ["知乎", "zhihu", "专栏", "文章", "zhuanlan.zhihu.com"],
+    },
+    {
+        "id": "publish_browser_toutiao", "name": "今日头条浏览器图文发布", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 打开头条号图文发布页发布文章（标题 5~30 字、正文、封面可选）",
+        "keywords": ["今日头条", "toutiao", "头条号", "图文", "mp.toutiao.com"],
+    },
+    {
+        "id": "publish_browser_douyin", "name": "抖音浏览器图文/视频发布", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 打开抖音创作者中心发布图文或视频（标题/描述 + 封面 + 标签）",
+        "keywords": ["抖音", "douyin", "creator.douyin.com", "短视频", "图文"],
+    },
+    {
+        "id": "publish_browser_smzdm", "name": "什么值得买浏览器好文投稿", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 打开什么值得买社区「写文章」投稿（标题 + 正文 + 话题/标签，提交后可能进入平台审核）",
+        "keywords": ["什么值得买", "smzdm", "值得买", "好文", "投稿", "post.smzdm.com"],
+    },
+    {
+        "id": "publish_browser_bilibili", "name": "B站浏览器专栏发布", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 进入 B站创作中心发布专栏文章（标题 + 正文 + 封面可选）",
+        "keywords": ["B站", "bilibili", "专栏", "视频", "member.bilibili.com"],
+    },
+    {
+        "id": "publish_browser_wechat", "name": "微信公众号浏览器图文发布", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "用浏览器控制本机 Chrome 登录微信公众号平台：新建图文消息（标题 + 正文 + 封面），优先保存草稿，群发需管理员确认",
+        "keywords": ["公众号", "wechat", "微信", "mp.weixin.qq.com", "图文消息"],
+    },
+    {
+        "id": "publish_browser_draft_fallback", "name": "浏览器存草稿兜底", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "无法直接发布（如平台需审核/暂无权限/用户未确认公开发布）时，把文章保存为平台草稿并回报 draft_saved",
+        "keywords": ["存草稿", "草稿", "兜底", "无法发布", "手动确认", "保存草稿"],
+    },
+    {
+        "id": "publish_result_report", "name": "发布结果回填", "version": "1.0",
+        "stage": "publish_report", "agent": "publish_reporter",
+        "description": "核验浏览器发布子Agent回报的结果（状态/链接/作品ID/证据/备注）并写入发布任务记录与编排日志",
+        "keywords": ["回填", "结果", "发布成功", "发布失败", "链接", "作品", "记录"],
+    },
+]
+
+ALL_SKILLS = SKILLS + PUBLISH_SKILLS
+SKILL_MAP = {s["id"]: s for s in ALL_SKILLS}
 
 # ---------------------------------------------------------------- 子Agent花名册
 
@@ -219,6 +298,38 @@ AGENTS = [
 
 AGENT_MAP = {a["id"]: a for a in AGENTS}
 
+# ---------------------------------------------------------------- 发布子Agent花名册（模块六）
+
+PUBLISH_AGENTS = [
+    {
+        "id": "publish_preflight", "name": "发布前检查子Agent", "stage": "publish_preflight",
+        "role": "校验审核状态、平台限制、风险提醒与合规项，给出能否进入浏览器发布的预检结论",
+        "candidates": ["publish_preflight_check"],
+    },
+    {
+        "id": "publish_packager", "name": "发布包组装子Agent", "stage": "publish_package",
+        "role": "按目标平台组装发布包：标题/摘要/正文/标签/封面建议",
+        "candidates": ["publish_package_build"],
+    },
+    {
+        "id": "browser_publisher", "name": "浏览器发布子Agent", "stage": "publish_browser",
+        "role": "用 WorkBuddy 浏览器技能控制本机 Chrome，按所选平台技能在目标平台填入发布包并发布/存草稿，回填结果",
+        "candidates": [
+            "publish_browser_xiaohongshu", "publish_browser_zhihu", "publish_browser_toutiao",
+            "publish_browser_douyin", "publish_browser_smzdm", "publish_browser_bilibili",
+            "publish_browser_wechat", "publish_browser_draft_fallback",
+        ],
+    },
+    {
+        "id": "publish_reporter", "name": "发布结果回填子Agent", "stage": "publish_report",
+        "role": "核验并记录浏览器发布子Agent回报的结果（状态、链接、作品ID、证据）",
+        "candidates": ["publish_result_report"],
+    },
+]
+
+PUBLISH_AGENT_MAP = {a["id"]: a for a in PUBLISH_AGENTS}
+ALL_AGENT_MAP = {**AGENT_MAP, **PUBLISH_AGENT_MAP}
+
 
 def _lower(s) -> str:
     return str(s or "").lower()
@@ -226,7 +337,7 @@ def _lower(s) -> str:
 
 def select_skill(agent_id: str, task_text: str = "") -> dict:
     """子Agent 在开工前检索技能库：按关键词命中数打分，返回最合适的 skill 与命中依据。"""
-    agent = AGENT_MAP.get(agent_id)
+    agent = ALL_AGENT_MAP.get(agent_id)
     if not agent:
         raise ValueError(f"未知子Agent：{agent_id}")
     cands = [SKILL_MAP[s] for s in agent["candidates"] if s in SKILL_MAP]
@@ -264,7 +375,7 @@ def select_skill(agent_id: str, task_text: str = "") -> dict:
 
 def rank_skills(agent_id: str, task_text: str = "") -> list:
     """返回某子Agent候选技能的完整评分排序（调试/展示用）。"""
-    agent = AGENT_MAP.get(agent_id)
+    agent = ALL_AGENT_MAP.get(agent_id)
     if not agent:
         raise ValueError(f"未知子Agent：{agent_id}")
     text = _lower(task_text)
@@ -279,18 +390,20 @@ def rank_skills(agent_id: str, task_text: str = "") -> list:
 
 
 def public_catalog() -> dict:
-    """对外展示的技能目录（按子Agent 分组）。"""
-    agents = []
-    for a in AGENTS:
-        agents.append({
-            **a,
-            "candidate_names": [SKILL_MAP[s]["name"] for s in a["candidates"] if s in SKILL_MAP],
-        })
+    """对外展示的技能目录（按生成 / 发布子Agent 分组）。"""
+    def _agents(group):
+        return [
+            {**a, "candidate_names": [SKILL_MAP[s]["name"] for s in a["candidates"] if s in SKILL_MAP]}
+            for a in group
+        ]
+
     return {
         "orchestrator": ORCHESTRATOR,
-        "agents": agents,
+        "publish_orchestrator": PUBLISH_ORCHESTRATOR,
+        "agents": _agents(AGENTS),
+        "publish_agents": _agents(PUBLISH_AGENTS),
         "skills": [
             {k: s.get(k) for k in ("id", "name", "version", "stage", "agent", "description", "keywords")}
-            for s in SKILLS
+            for s in ALL_SKILLS
         ],
     }
