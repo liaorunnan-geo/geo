@@ -77,7 +77,7 @@
 
 ## 7. 大模型配置（可选）
 
-服务器 `/home/ubuntu/geo/.env`（不进 git）：
+服务器 `/home/ubuntu/geo/.env`（内容同仓库 `.secrets/geo.env`，随私有仓库入库）：
 ```
 LLM_API_KEY=          # 为空 = 走内置规则提取器；填上 = LLM 抽取 + 图片多模态识别
 LLM_BASE_URL=https://api.deepseek.com/v1

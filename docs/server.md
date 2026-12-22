@@ -1,6 +1,6 @@
 # 服务器与部署文档（GEO 项目）
 
-> 目标：换一台机器照本文档能接着干。敏感信息（密码/私钥）只存本机 `.secrets/`，不进本文件。
+> 目标：换一台机器照本文档能接着干。凭据集中存放在 `.secrets/`（按所有者 2026-12-22 决定随私有仓库入库，见 AGENTS.md 规则5；仓库必须保持 Private）。
 
 ## 服务器
 
@@ -32,7 +32,7 @@
 
 - **数据库全部绑定 127.0.0.1，不公网暴露**；本地访问走 SSH 隧道：
   `ssh -L 5432:127.0.0.1:5432 -L 7474:127.0.0.1:7474 -L 7687:127.0.0.1:7687 -L 19530:127.0.0.1:19530 ubuntu@119.29.166.205`
-- 密码：服务器 `/home/ubuntu/geo/.env`（权限 600）与本机 `.secrets/db.json` 一致，不进 git；CI rsync 已 `--exclude=".env"` 保护
+- 密码：服务器 `/home/ubuntu/geo/.env`（权限 600）与本机 `.secrets/geo.env`、`.secrets/db.json` 一致；`.secrets/` 已解除忽略并随私有仓库提交（AGENTS.md 规则5）；CI rsync 仍 `--exclude=".env"`，保护服务器上的 `.env` 不被覆盖/删除
 - 内存预算：pg 512m / neo4j 1g / etcd 256m / minio 384m / milvus 1536m（mem_limit 硬顶）；swap 已扩至 4G、swappiness=10
 - 数据卷：pg_data / neo4j_data / etcd_data / minio_data / milvus_data（docker volume）
 - 注意：MinIO 用 latest 而非锁定版本（锁定 tag 拉取超时，见 PITFALLS G-006）
