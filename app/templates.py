@@ -17,6 +17,9 @@ STATUS_LABELS = {"draft": "草稿", "pending_review": "待审核", "verified": "
 # 用户问题挖掘的 7 类意图（模块二）
 QUESTION_INTENTS = ["价格", "静音", "节能", "场景", "对比", "选购", "功能"]
 
+# AI 推荐分析（模块三）默认监测的引擎
+AI_ENGINES = ["豆包", "DeepSeek", "Kimi"]
+
 
 def meta() -> dict:
     return {
@@ -27,6 +30,7 @@ def meta() -> dict:
         "statuses": STATUS_LABELS,
         "question_intents": QUESTION_INTENTS,
         "question_targets": {"min": 30, "max": 50, "key_min": 5, "key_max": 10},
+        "ai_engines": AI_ENGINES,
     }
 
 

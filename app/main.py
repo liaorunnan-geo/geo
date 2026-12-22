@@ -5,10 +5,12 @@
 - 采集 Agent：app/agent/（链接 / 文本 / PDF / Excel / 图片 → 提取 → 清洗 → 草稿入待核验）
 - 存储：PostgreSQL（DATABASE_URL）；每条参数保留数据来源与测试条件，人工核验后入库
 """
+import json
 import os
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -17,9 +19,17 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
-from .agent import pipeline, question_miner
+from .agent import ai_analyzer, pipeline, question_miner
 from .db import Base, engine, get_db
-from .models import AuditLog, CollectionJob, Product, ProductEvidence, ProductParam, UserQuestion
+from .models import (
+    AiAnalysisRun,
+    AuditLog,
+    CollectionJob,
+    Product,
+    ProductEvidence,
+    ProductParam,
+    UserQuestion,
+)
 
 APP_VERSION = os.getenv("APP_VERSION", "0.2.0")
 BASE_DIR = Path(__file__).resolve().parent
@@ -455,6 +465,152 @@ def list_all_questions(intent: str = "", key_only: bool = False, product_id: str
     return qs
 
 
+# ---------------------------------------------------------------- AI 推荐分析（模块三）
+
+def _j(s, default):
+    try:
+        return json.loads(s) if s else default
+    except Exception:
+        return default
+
+
+def ai_run_dict(r: AiAnalysisRun) -> dict:
+    return {
+        "id": r.id, "product_id": r.product_id, "engine": r.engine,
+        "question": r.question_text, "answer": r.answer_text,
+        "search_enabled": bool(r.search_enabled),
+        "recommendations": _j(r.recommendations_json, []),
+        "why": _j(r.why_json, []),
+        "citations": _j(r.citations_json, []),
+        "evidence": _j(r.evidence_json, []),
+        "brands": _j(r.brands_json, []),
+        "our_mentioned": bool(r.our_mentioned),
+        "our_comment": r.our_comment or "",
+        "missing_info": _j(r.missing_info_json, []),
+        "created_at": _iso(r.created_at),
+    }
+
+
+def _parse_citations_text(text: str) -> list:
+    out = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.replace("\t", "|").split("|")]
+        parts += [""] * (4 - len(parts))
+        site, title, url, note = parts[0][:80], parts[1][:300], parts[2][:1024], parts[3][:400]
+        if not (site or title or url):
+            continue
+        if not site and url:
+            try:
+                site = urlparse(url).netloc
+            except Exception:
+                site = ""
+        out.append({"site": site, "title": title, "url": url, "note": note})
+    return out
+
+
+@app.post("/api/ai-analysis/runs", status_code=201)
+def create_ai_run(body: schemas.AiRunCreate, db: Session = Depends(get_db)):
+    engine = (body.engine or "").strip()
+    question = (body.question or "").strip()
+    answer = (body.answer or "").strip()
+    if not engine:
+        raise HTTPException(400, "engine 不能为空")
+    if not question or not answer:
+        raise HTTPException(400, "问题和 AI 回答全文不能为空")
+    product = db.get(Product, body.product_id) if body.product_id else None
+    citations_in = _parse_citations_text(body.citations)
+    analysis = ai_analyzer.analyze(engine, question, answer, citations_in, product)
+    brands = analysis.get("brands") or sorted({r["brand"] for r in analysis["recommendations"] if r.get("brand")})
+    run = AiAnalysisRun(
+        product_id=product.id if product else None,
+        question_text=question[:2000], engine=engine[:32], search_enabled=True,
+        answer_text=answer,
+        recommendations_json=json.dumps(analysis["recommendations"], ensure_ascii=False),
+        why_json=json.dumps(analysis["why"], ensure_ascii=False),
+        citations_json=json.dumps(analysis["citations"], ensure_ascii=False),
+        evidence_json=json.dumps(analysis["evidence"], ensure_ascii=False),
+        brands_json=json.dumps(brands, ensure_ascii=False),
+        our_mentioned=bool(analysis["our_mentioned"]),
+        our_comment=analysis.get("our_comment") or "",
+        missing_info_json=json.dumps(analysis["missing_info"], ensure_ascii=False),
+        analysis_json=json.dumps(analysis, ensure_ascii=False),
+        source="browser",
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return ai_run_dict(run)
+
+
+@app.get("/api/ai-analysis/runs")
+def list_ai_runs(product_id: str = "", engine: str = "", db: Session = Depends(get_db)):
+    query = db.query(AiAnalysisRun).order_by(AiAnalysisRun.id.desc())
+    if product_id.strip().isdigit():
+        query = query.filter(AiAnalysisRun.product_id == int(product_id))
+    if engine:
+        query = query.filter(AiAnalysisRun.engine == engine)
+    return [ai_run_dict(r) for r in query.limit(200).all()]
+
+
+@app.get("/api/ai-analysis/summary")
+def ai_summary(product_id: str = "", db: Session = Depends(get_db)):
+    query = db.query(AiAnalysisRun)
+    if product_id.strip().isdigit():
+        query = query.filter(AiAnalysisRun.product_id == int(product_id))
+    runs = query.all()
+    engines, brand_c, model_c, site_c, missing_c = {}, {}, {}, {}, {}
+    mentioned = 0
+    for r in runs:
+        engines[r.engine] = engines.get(r.engine, 0) + 1
+        if r.our_mentioned:
+            mentioned += 1
+        for b in _j(r.brands_json, []):
+            if b:
+                brand_c[b] = brand_c.get(b, 0) + 1
+        for rec in _j(r.recommendations_json, []):
+            name = " ".join(x for x in (rec.get("brand", ""), rec.get("model", "")) if x).strip()
+            if name:
+                model_c[name] = model_c.get(name, 0) + 1
+        for c in _j(r.citations_json, []):
+            site = (c.get("site") or "").strip()
+            if not site and c.get("url"):
+                try:
+                    site = urlparse(c["url"]).netloc
+                except Exception:
+                    site = ""
+            if site:
+                site_c[site] = site_c.get(site, 0) + 1
+        for m in _j(r.missing_info_json, []):
+            key = m[:60]
+            if key:
+                missing_c[key] = missing_c.get(key, 0) + 1
+
+    def top(counter, n=12):
+        return sorted(({"name": k, "count": v} for k, v in counter.items()), key=lambda x: -x["count"])[:n]
+
+    return {
+        "runs_total": len(runs),
+        "engines": engines,
+        "our_mentioned": mentioned,
+        "brands_top": top(brand_c),
+        "models_top": top(model_c),
+        "sites_top": top(site_c),
+        "missing_top": top(missing_c),
+    }
+
+
+@app.delete("/api/ai-analysis/runs/{rid}", status_code=204)
+def delete_ai_run(rid: int, db: Session = Depends(get_db)):
+    r = db.get(AiAnalysisRun, rid)
+    if not r:
+        raise HTTPException(404, "分析记录不存在")
+    db.delete(r)
+    db.commit()
+
+
 # ---------------------------------------------------------------- 审核
 
 @app.post("/api/products/{pid}/audit")
@@ -557,6 +713,7 @@ def get_stats(db: Session = Depends(get_db)):
     ) or 0
     questions_total = db.scalar(select(func.count(UserQuestion.id))) or 0
     questions_key = db.scalar(select(func.count(UserQuestion.id)).where(UserQuestion.is_key.is_(True))) or 0
+    ai_runs_total = db.scalar(select(func.count(AiAnalysisRun.id))) or 0
     return {
         "products_total": total_products,
         "products_by_status": by_status,
@@ -566,4 +723,5 @@ def get_stats(db: Session = Depends(get_db)):
         "jobs_running": jobs_running,
         "questions_total": questions_total,
         "questions_key": questions_key,
+        "ai_runs_total": ai_runs_total,
     }

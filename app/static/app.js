@@ -79,12 +79,14 @@
     if (h.indexOf('products/') === 0) ctx = { name: 'product', id: h.split('/')[1] };
     else if (h.indexOf('jobs') === 0) ctx = { name: 'jobs' };
     else if (h.indexOf('questions') === 0) ctx = { name: 'questions' };
+    else if (h.indexOf('ai-analysis') === 0) ctx = { name: 'ai-analysis' };
     $$('.nav-item').forEach((a) =>
       a.classList.toggle('active', a.dataset.nav === (ctx.name === 'product' ? 'products' : ctx.name)));
     try {
       if (ctx.name === 'product') await viewProduct(ctx.id);
       else if (ctx.name === 'jobs') await viewJobs();
       else if (ctx.name === 'questions') await viewQuestions();
+      else if (ctx.name === 'ai-analysis') await viewAiAnalysis();
       else await viewProducts();
     } catch (e) {
       $('#app').innerHTML = '<div class="empty-card">加载失败：' + esc(e.message) + '</div>';
@@ -121,6 +123,7 @@
         '<div class="stat"><div class="stat-num">' + s.params_total + '</div><div class="stat-label">参数总数（已核对 ' + s.params_verified + '）</div></div>' +
         '<div class="stat"><div class="stat-num">' + s.jobs_total + '</div><div class="stat-label">采集任务' + (s.jobs_running ? '（进行中 ' + s.jobs_running + '）' : '') + '</div></div>' +
         '<div class="stat"><div class="stat-num">' + (s.questions_total || 0) + '</div><div class="stat-label">用户问题（重点 ' + (s.questions_key || 0) + '）</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (s.ai_runs_total || 0) + '</div><div class="stat-label">AI 推荐分析</div></div>' +
       '</section>' +
       '<section class="card collect-card">' +
         '<div class="collect-head"><h2>信息采集</h2>' +
@@ -682,6 +685,134 @@
       '</section>';
     $('#qq-intent').addEventListener('change', (e) => { QQ_FILTER.intent = e.target.value; render(); });
     $('#qq-keyonly').addEventListener('change', (e) => { QQ_FILTER.keyOnly = e.target.checked; render(); });
+  }
+
+  /* ---------------- AI 推荐分析（模块三） ---------------- */
+  function engCls(e) {
+    if (e === '豆包') return 'eng-doubao';
+    if (e === 'DeepSeek') return 'eng-deepseek';
+    if (e === 'Kimi') return 'eng-kimi';
+    return 'eng-other';
+  }
+
+  function hBars(items) {
+    if (!items || !items.length) return '<div class="muted small">暂无数据</div>';
+    const max = items[0].count || 1;
+    return items.map((it) =>
+      '<div class="hbar"><span class="hbar-name" title="' + esc(it.name) + '">' + esc(it.name) + '</span>' +
+      '<div class="hbar-track"><div class="hbar-fill" style="width:' + Math.max(6, Math.round(it.count * 100 / max)) + '%"></div></div>' +
+      '<span class="hbar-val">' + it.count + '</span></div>').join('');
+  }
+
+  function aiRunCard(r) {
+    const recs = r.recommendations || [];
+    const cits = r.citations || [];
+    const evid = r.evidence || [];
+    const miss = r.missing_info || [];
+    return '<div class="card ai-run-card">' +
+      '<div class="ai-run-head">' +
+        '<span class="eng-badge ' + engCls(r.engine) + '">' + esc(r.engine) + '</span>' +
+        (r.search_enabled ? '<span class="tag-soft">联网搜索</span>' : '') +
+        '<span class="ai-q">' + esc(r.question) + '</span>' +
+        '<span class="muted small">#' + r.id + ' · ' + fmtTime(r.created_at) + '</span>' +
+        (r.our_mentioned ? '<span class="badge verified">提到我方</span>' : '<span class="badge draft">未提我方</span>') +
+        '<button class="btn btn-sm btn-del-ai" data-id="' + r.id + '">删除</button>' +
+      '</div>' +
+      (recs.length ? '<div class="ai-block"><div class="ai-block-title">AI 推荐的产品（' + recs.length + '）</div>' +
+        '<div class="tbl-wrap"><table class="tbl ai-rec-tbl"><thead><tr><th style="width:26px">#</th><th>品牌</th><th>型号/系列</th><th>价格/价位</th><th>关键参数与卖点</th><th>推荐理由</th></tr></thead><tbody>' +
+        recs.map((x) => '<tr><td>' + esc(x.rank) + '</td><td><b>' + esc(x.brand) + '</b></td><td>' + esc(x.model) + '</td><td>' + esc(x.price_hint) + '</td><td>' + esc(x.key_params) + '</td><td>' + esc(x.reason) + '</td></tr>').join('') +
+        '</tbody></table></div></div>' : '') +
+      ((r.why || []).length ? '<div class="ai-block"><div class="ai-block-title">为什么推荐这些（AI 的选购逻辑）</div><ul class="ai-ul">' +
+        r.why.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul></div>' : '') +
+      (cits.length ? '<div class="ai-block"><div class="ai-block-title">引用的网站/文章（' + cits.length + ' 条）</div><ul class="ai-cites">' +
+        cits.map((c) => '<li><span class="tag">' + esc(c.site || '—') + '</span>' +
+          (c.url ? '<a class="small" href="' + esc(c.url) + '" target="_blank" rel="noopener">' + esc(c.title || c.url) + '</a>' : '<span class="small">' + esc(c.title || '—') + '</span>') +
+          (c.note ? '<div class="muted small">' + esc(c.note) + '</div>' : '') + '</li>').join('') + '</ul></div>' : '') +
+      (evid.length ? '<div class="ai-block"><div class="ai-block-title">文章/回答提供的参数证据</div><ul class="ai-ul two-col">' +
+        evid.map((e) => '<li><b>' + esc(e.param) + '：</b>' + esc(e.detail) + '</li>').join('') + '</ul></div>' : '') +
+      ((miss.length || r.our_comment) ? '<div class="ai-block ai-gap"><div class="ai-block-title">我方产品的位置与缺少的公开信息</div>' +
+        (r.our_comment ? '<div class="small" style="margin-bottom:4px">位置：' + esc(r.our_comment) + '</div>' : '') +
+        (miss.length ? '<ul class="ai-ul">' + miss.map((x) => '<li>' + esc(x) + '</li>').join('') + '</ul>' : '') + '</div>' : '') +
+      '<details class="ai-ans"><summary>查看 AI 回答原文（' + (r.answer || '').length + ' 字）</summary><pre class="ai-answer">' + esc(r.answer) + '</pre></details>' +
+    '</div>';
+  }
+
+  async function viewAiAnalysis() {
+    const res = await Promise.all([api('/ai-analysis/summary'), api('/ai-analysis/runs'), api('/products')]);
+    const sum = res[0], runs = res[1], products = res[2];
+    const engines = META.ai_engines || ['豆包', 'DeepSeek', 'Kimi'];
+    const engCount = Object.keys(sum.engines || {}).length;
+
+    $('#app').innerHTML =
+      '<header class="page-head">' +
+        '<div><h1>AI 推荐分析（现状摸底基线）</h1>' +
+        '<p class="muted">在豆包 / DeepSeek / Kimi（开启联网搜索）真实提问 → 记录：AI 推荐了谁、为什么、引用了哪些网站文章、提供了哪些参数证据、我方缺什么公开信息</p></div>' +
+        '<button class="btn btn-primary" id="btn-add-ai-run">+ 录入 AI 回答分析</button>' +
+      '</header>' +
+      '<section class="stats-grid">' +
+        '<div class="stat"><div class="stat-num">' + sum.runs_total + '</div><div class="stat-label">分析记录</div></div>' +
+        '<div class="stat"><div class="stat-num">' + engCount + '/' + engines.length + '</div><div class="stat-label">覆盖引擎</div></div>' +
+        '<div class="stat"><div class="stat-num">' + sum.our_mentioned + '</div><div class="stat-label">提到我方次数</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (sum.brands_top || []).length + '</div><div class="stat-label">被推荐品牌数</div></div>' +
+      '</section>' +
+      '<div class="two-col-grid">' +
+        '<section class="card"><div class="cat-head"><h3>品牌被推荐频次</h3></div>' + hBars(sum.brands_top || []) + '</section>' +
+        '<section class="card"><div class="cat-head"><h3>被引用的站点</h3></div>' + hBars(sum.sites_top || []) + '</section>' +
+      '</div>' +
+      ((sum.models_top || []).length ? '<section class="card" style="margin-top:14px"><div class="cat-head"><h3>被推荐型号/产品频次</h3></div>' + hBars(sum.models_top) + '</section>' : '') +
+      '<section><div class="section-head"><h2>分析记录</h2><span class="muted small">共 ' + runs.length + ' 条</span></div>' +
+        (runs.length ? runs.map(aiRunCard).join('')
+          : '<div class="empty-card">还没有 AI 推荐分析记录。点右上角「+ 录入 AI 回答分析」，把在豆包 / DeepSeek / Kimi（联网搜索）提问得到的回答全文和引用来源粘进来，系统会调用 LLM 自动解析成结构化记录。</div>') +
+      '</section>';
+
+    $('#btn-add-ai-run').addEventListener('click', () => openAiRunModal(products));
+    $$('.btn-del-ai', $('#app')).forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm('删除这条 AI 分析记录？')) return;
+      try { await api('/ai-analysis/runs/' + b.dataset.id, { method: 'DELETE' }); toast('已删除'); render(); }
+      catch (e) { toast(e.message, 'err'); }
+    }));
+  }
+
+  function openAiRunModal(products) {
+    const engines = META.ai_engines || ['豆包', 'DeepSeek', 'Kimi'];
+    const prodOpts = '<option value="">（不关联商品）</option>' +
+      (products || []).map((p) => '<option value="' + p.id + '">#' + p.id + ' ' + esc(p.name).slice(0, 30) + '</option>').join('');
+    openModal(
+      '<h3>录入一条 AI 回答并自动分析</h3>' +
+      '<div class="form-grid" style="grid-template-columns:1fr">' +
+        '<div class="row">' +
+          '<label style="flex:1">AI 引擎<select id="ai-engine">' + engines.map((e) => '<option>' + esc(e) + '</option>').join('') + '</select></label>' +
+          '<label style="flex:2">关联我方商品（用于对比缺什么）<select id="ai-product">' + prodOpts + '</select></label>' +
+        '</div>' +
+        '<label>消费者问题<textarea id="ai-question" rows="2" placeholder="如：预算 200 元，想买一个放在卧室的电风扇，要求晚上睡觉安静、比较省电，有哪些具体型号推荐？"></textarea></label>' +
+        '<label>AI 回答全文（联网搜索）<textarea id="ai-answer" rows="7" placeholder="把 AI 回答完整复制到这里（含推荐型号/理由/选购要点）"></textarea></label>' +
+        '<label>引用网页（可选，每行一条：站点|标题|链接|备注）<textarea id="ai-cites" rows="4" placeholder="什么值得买|小米1X升级版评测|https://post.smzdm.com/p/xxx/|给出噪声/功率实测"></textarea></label>' +
+      '</div>' +
+      '<p class="hint">提交后调用 LLM（qwen-plus）解析：推荐品牌型号 / 推荐原因 / 引用来源 / 参数证据 / 我方缺失信息，约需 15~40 秒。</p>' +
+      '<div class="modal-actions">' +
+        '<button class="btn" id="ai-cancel">取消</button>' +
+        '<button class="btn btn-primary" id="ai-save">提交并分析</button>' +
+      '</div>');
+    $('#ai-cancel').addEventListener('click', closeModal);
+    $('#ai-save').addEventListener('click', async () => {
+      const body = {
+        engine: $('#ai-engine').value,
+        question: $('#ai-question').value.trim(),
+        answer: $('#ai-answer').value.trim(),
+        citations: $('#ai-cites').value.trim(),
+        product_id: $('#ai-product').value ? Number($('#ai-product').value) : null,
+      };
+      if (!body.question || !body.answer) return toast('问题与 AI 回答全文必填', 'warn');
+      const btn = $('#ai-save');
+      btn.disabled = true;
+      btn.textContent = 'AI 分析中…';
+      try {
+        await api('/ai-analysis/runs', { method: 'POST', body: body });
+        toast('已分析并入库');
+        closeModal();
+        render();
+      } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '提交并分析'; }
+    });
   }
 
   window.addEventListener('hashchange', render);

@@ -78,3 +78,11 @@ class QuestionUpdate(BaseModel):
     rationale: Optional[str] = None
     priority: Optional[int] = None
     is_key: Optional[bool] = None
+
+
+class AiRunCreate(BaseModel):
+    engine: str
+    question: str
+    answer: str
+    citations: str = ""          # 每行一条：站点|标题|链接|备注（后两项可省）
+    product_id: Optional[int] = None

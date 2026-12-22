@@ -111,3 +111,26 @@ class UserQuestion(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     product = relationship("Product", back_populates="questions")
+
+
+class AiAnalysisRun(Base):
+    """AI 推荐分析（模块三）：某问题在某 AI 引擎（开联网搜索）的回答 + LLM 结构化解析。"""
+    __tablename__ = "ai_analysis_runs"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True)
+    question_text = Column(Text, nullable=False)
+    engine = Column(String(32), nullable=False)            # 豆包 / DeepSeek / Kimi / 其他
+    search_enabled = Column(Boolean, default=True)         # 是否开启联网搜索
+    answer_text = Column(Text, default="")                 # AI 回答全文（证据原文）
+    recommendations_json = Column(Text, default="[]")      # [{rank, brand, model, price_hint, key_params, reason}]
+    why_json = Column(Text, default="[]")                  # 推荐原因/选购标准 [str]
+    citations_json = Column(Text, default="[]")            # [{site, title, url, note}]
+    evidence_json = Column(Text, default="[]")             # [{param, detail}] 引文提供的参数/证据
+    brands_json = Column(Text, default="[]")               # 推荐品牌列表
+    our_mentioned = Column(Boolean, default=False)         # 是否提到我方产品
+    our_comment = Column(Text, default="")
+    missing_info_json = Column(Text, default="[]")         # 我方缺少的公开信息 [str]
+    analysis_json = Column(Text, default="{}")             # 完整解析 JSON
+    source = Column(String(16), default="browser")         # 录入来源
+    created_at = Column(DateTime, default=utcnow)
