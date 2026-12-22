@@ -46,7 +46,7 @@ geo/
 - [x] **模块三：AI 推荐分析（现状摸底基线）** → 同一服务 `#/ai-analysis`：豆包 / DeepSeek / Kimi 联网实测 → 记录 AI 推荐品牌型号、推荐原因、引用网站文章、证据参数、我方缺失公开信息；首轮基线报告见 `docs/module3-ai-baseline.md`
 - [x] **模块四：内容生产 Agent（人群 → 平台 → 文章）** → 同一服务 `#/content`：按 6 类人群画像匹配 7 个平台（小红书 / 知乎 / 今日头条 / 抖音 / 什么值得买 / B站 / 公众号），基于知识库 + 用户问题生成平台风格文章，并做事实核对（编造参数 / 虚构体验 / 内部术语 / 未提供链接）；设计见 `docs/module4-content-agent.md`
 - [x] **模块四·升级：多 Agent 编排 + 技能库 + 人工审核（v0.4.0）** → 同一服务 `#/content`：主 Agent 编排 7 个子 Agent（人群洞察 / 平台策略 / 问题策划 / 内容写作 / 事实核对 / 合规审核 / 人工审核调度），每个子 Agent 自动检索技能库（23 个技能）选技能；生成即进入「待人工审核」，审核员通过/驳回/重新提交，改稿自动重审，全程 `content_reviews` 留痕；设计见 `docs/module5-multi-agent-review.md`
-- [x] **模块六：发布中心 + 浏览器发布子Agent（v0.5.0）** → 同一服务 `#/publish`：仅审核通过文章可发布；发布主 Agent 编排 4 个子 Agent（发布前检查/发布包组装/浏览器发布子Agent 选平台技能+11步计划/发布结果回填），`content_publications` 记录任务；浏览器发布子Agent 技能 `geo-browser-publisher`（基于 WorkBuddy 浏览器技能控制本机 Chrome，发布前人工确认，支持存草稿与回填）；设计见 `docs/module6-browser-publisher.md`
+- [x] **模块六：发布中心 + 浏览器发布子Agent（v0.5.1/0.5.2）** → 同一服务 `#/publish`：仅审核通过文章可发布；发布主 Agent 编排 4 个子 Agent（发布前检查/发布包组装/浏览器发布子Agent 选平台技能+11步计划/发布结果回填），`content_publications` 记录任务；浏览器发布子Agent 技能 `geo-browser-publisher`（基于 WorkBuddy 浏览器技能控制本机 Chrome，发布前人工确认，支持存草稿与回填）；**按所有者规则小红书渠道已停用发布**（v0.5.1 硬拦截）。实测结果：知乎、今日头条已发布成功，什么值得买已存草稿（待补必填封面图）；设计见 `docs/module6-browser-publisher.md`
 
 ## 兄弟项目
 

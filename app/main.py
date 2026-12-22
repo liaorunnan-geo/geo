@@ -35,7 +35,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.5.1")
+APP_VERSION = os.getenv("APP_VERSION", "0.5.2")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 

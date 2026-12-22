@@ -80,7 +80,7 @@
 | 知乎 | publish_browser_zhihu | https://zhuanlan.zhihu.com/write | 写文章（专栏） | 100 字 | 无硬性 | 发布设置加 3~5 话题 |
 | 今日头条 | publish_browser_toutiao | https://mp.toutiao.com/profile_v4/graphic/publish | 图文 | 30 字 | 无硬性 | 标题 5~30 字，封面可选 |
 | 抖音 | publish_browser_douyin | https://creator.douyin.com/creator-micro/content/upload | 发布图文/视频 | 30 字 | 1000 字 | 描述追加 #话题 |
-| 什么值得买 | publish_browser_smzdm | https://post.smzdm.com/ | 好文/写文章 | 50 字 | 无硬性 | 提交后可能进入平台审核（note 注明审核中） |
+| 什么值得买 | publish_browser_smzdm | https://post.smzdm.com/ | 好文/写文章 | 30 字 | 无硬性 | 封面必填（4:3/3:4/1:1，需上传图片）；提交后可能进入平台审核（note 注明审核中）；无法上传封面时存草稿 `draft_saved` |
 | B站 | publish_browser_bilibili | https://member.bilibili.com/platform/home | 专栏文章 | 40 字 | 无硬性 | 创作中心→专栏/文章投稿 |
 | 微信公众号 | publish_browser_wechat | https://mp.weixin.qq.com/ | 图文消息 | 64 字 | 无硬性 | 必须封面；默认先存草稿，群发需管理员确认 |
 | （兜底） | publish_browser_draft_fallback | — | 存草稿 | — | — | 无法直接发布/未确认/暂无权限时存草稿并回报 `draft_saved` |
@@ -120,6 +120,16 @@
 - `content_publications` 表自动建好；`/api/publish/summary` 全 0；`/api/content/skills` 返回 `publish_orchestrator` + 4 个发布子Agent（浏览器发布子Agent 8 候选）+ 34 技能；`#/publish` 无审核通过文章时显示空态引导
 - 当前 5 篇文章仍为 `pending_review`（#1/#5/#7/#8/#9），0 篇 approved，发布任务 0 条——等待人工审核通过后生成发布任务
 - 浏览器登录态探测（本机 Chrome，2026-12-23 00:05）：小红书创作服务平台 / 知乎写文章 / 头条号 / 什么值得买社区 **均未登录**；四个对应标签页已留在用户 Chrome 中（tab 14~17），待用户登录后再执行发布
+
+## 8.1 真实发布记录（2026-12-23 00:30~00:50，用户授权并确认公开发布）
+
+- 渠道规则：**按项目所有者指示，小红书渠道停用发布**（`DISABLED_PLATFORMS` 硬拦截，v0.5.1）。审核处理：除小红书相关 2 篇驳回外，其余 3 篇通过（#5 知乎、#7 什么值得买、#8 今日头条），审核员记为「廖润楠」。
+- 浏览器发布子Agent（Chrome + 登录态）执行 3 个任务：
+  - **#1 知乎 → 发布成功**：`https://zhuanlan.zhihu.com/p/2118865450947891270`（标题/正文 890 字/话题「电风扇」填入 → 发布 → 回填 published）
+  - **#3 今日头条 → 发布成功**：`https://www.toutiao.com/article/7722167742832394793/`（作品 ID 7722167742832394793；标题按平台 30 字上限截短为「299元的美的落地扇FSA40XE值不值？中老年用着省电又…」；正文平台显示 590 字；无封面；未授权同步第三方；回填 published）
+  - **#2 什么值得买 → 已存草稿 draft_saved**：编辑器自动保存草稿 https://post.smzdm.com/edit/az8zg3e0 ；标题按页面实测上限 30 字截短为「美的 FSA40XE 落地扇值不值得买？299元3档50W…」，正文平台显示 795 字；发布设置必填「封面图」，当前浏览器工具无文件上传能力，停止发布并回报 draft_saved（note 写明待补封面后发布）
+- `publish-summary`: `total 3 · published 2 · draft_saved 1 · queued/processing/failed 0`；`review-summary`: `approved 3 · rejected 2 · pending 0`
+- 实测发现：什么值得买实际标题上限 30 字（原剧本写 50，已修正）、封面必填；公众号/其他平台发布前应以页面实测为准
 
 ## 9. 踩坑（已入 PITFALLS.md）
 
