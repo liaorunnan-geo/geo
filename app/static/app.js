@@ -17,8 +17,11 @@
   const QQ_FILTER = { intent: '', keyOnly: false };
   const UNIT_HINT = { price: '元' };
   /* 模块四：内容生产（跨页面保留工作台状态） */
-  const CONTENT_FILTER = { platform: '', persona: '' };
-  const CONTENT_FORM = { productId: '', persona: 'student', platform: '', extra: '', rec: null, questions: [], selected: {} };
+  const CONTENT_FILTER = { platform: '', persona: '', status: '' };
+  const CONTENT_FORM = { productId: '', persona: 'student', platform: '', extra: '', rec: null, questions: [], selected: {}, customizedQuestions: false };
+  const ART_STATUS_LABEL = { pending_review: '待人工审核', approved: '审核通过', rejected: '已驳回', draft: '待人工审核' };
+  const ART_STATUS_BADGE = { pending_review: 'pending_review', approved: 'approved', rejected: 'rejected', draft: 'draft' };
+  const REVIEW_ACTION_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', resubmit: '重新提交审核' };
 
   let META = null;
 
@@ -932,15 +935,18 @@
     $$('.q-pick-chk', box).forEach((chk) => chk.addEventListener('change', () => {
       if (chk.checked) CONTENT_FORM.selected[chk.dataset.qid] = true;
       else delete CONTENT_FORM.selected[chk.dataset.qid];
+      CONTENT_FORM.customizedQuestions = true;
       updatePickCount();
     }));
     $('#btn-pick-keys').addEventListener('click', () => {
       CONTENT_FORM.selected = {};
       qs.filter((q) => q.is_key).forEach((q) => { CONTENT_FORM.selected[q.id] = true; });
+      CONTENT_FORM.customizedQuestions = false;
       renderStudioQuestions();
     });
     $('#btn-pick-clear').addEventListener('click', () => {
       CONTENT_FORM.selected = {};
+      CONTENT_FORM.customizedQuestions = true;
       renderStudioQuestions();
     });
     updatePickCount();
@@ -966,6 +972,7 @@
         const keys = CONTENT_FORM.questions.filter((q) => q.is_key);
         const defs = keys.length ? keys : CONTENT_FORM.questions.slice(0, 5);
         defs.forEach((q) => { kept[q.id] = true; });
+        CONTENT_FORM.customizedQuestions = false;
       }
       CONTENT_FORM.selected = kept;
       renderStudioQuestions();
@@ -993,7 +1000,7 @@
           '<pre class="job-log">' + esc(j.log || '等待执行…') + '</pre>';
       }
       if (j.status === 'success') {
-        toast('文章已生成并入库（草稿），可展开查看和修改');
+        toast('文章已生成并进入「待人工审核」队列，请人工审核');
         if (btn) { btn.disabled = false; btn.textContent = '生成文章'; }
         setTimeout(() => render(), 900);
         return j;
@@ -1053,11 +1060,150 @@
       if (!body.title || !body.body) return toast('标题和正文不能为空', 'warn');
       try {
         await api('/content/articles/' + a.id, { method: 'PATCH', body: body });
-        toast('已保存');
+        toast((a.status === 'approved' || a.status === 'rejected')
+          ? '已保存，内容修改后自动重新进入「待人工审核」队列'
+          : '已保存');
         closeModal();
         render();
       } catch (e) { toast(e.message, 'err'); }
     });
+  }
+
+  function reviewBadge(status) {
+    const s = status || 'pending_review';
+    return '<span class="badge ' + (ART_STATUS_BADGE[s] || 'draft') + '">' + (ART_STATUS_LABEL[s] || s) + '</span>';
+  }
+
+  function reviewerName() {
+    try { return localStorage.getItem('geo_reviewer') || '人工审核员'; } catch (e) { return '人工审核员'; }
+  }
+
+  function orchestrationBlock(meta) {
+    const orch = meta.orchestration;
+    if (!orch || !orch.steps || !orch.steps.length) {
+      return '<div class="muted small" style="margin-top:6px">旧版生成（无主 Agent 编排记录）</div>';
+    }
+    const total = orch.total_ms ? (orch.total_ms / 1000).toFixed(1) : '-';
+    return '<div class="art-block">' +
+      '<div class="ai-block-title">主 Agent 编排链路（' + esc((orch.orchestrator || {}).name || '主Agent') + ' · ' + orch.steps.length + ' 个子 Agent · ' + esc(String(total)) + 's）</div>' +
+      '<ol class="orch-steps">' + orch.steps.map((st) => {
+        const ag = st.agent || {};
+        const sk = st.skill || {};
+        return '<li class="orch-step">' +
+          '<span class="step-ord">' + esc(String(st.order)) + '</span>' +
+          '<div class="step-main">' +
+            '<div><b>' + esc(ag.name || '') + '</b> → <span class="skill-chip">' + esc(sk.name || '') + ' v' + esc(sk.version || '1.0') + '</span>' +
+              '<span class="skill-score">匹配 ' + esc(String(sk.score)) + '</span>' +
+              '<span class="muted small"> · ' + esc(String(st.duration_ms)) + 'ms</span></div>' +
+            '<div class="muted small">' + esc(st.summary || '') + '</div>' +
+            ((sk.matched && sk.matched.length)
+              ? '<div class="muted small">技能命中：' + esc(sk.matched.join('、')) + '</div>'
+              : (sk.reason ? '<div class="muted small">' + esc(sk.reason) + '</div>' : '')) +
+          '</div>' +
+        '</li>';
+      }).join('') + '</ol></div>';
+  }
+
+  function complianceBlock(meta) {
+    const comp = meta.compliance;
+    if (!comp) return '';
+    const issues = comp.issues || [];
+    const geo = comp.geo || {};
+    if (!issues.length) {
+      return '<div class="art-block"><div class="ai-block-title">合规与 GEO 覆盖检查</div>' +
+        '<div class="art-ok-line">✓ 未发现广告法极限词 / 平台引流敏感词；品牌型号与目标问题覆盖达标（' +
+        esc(String(geo.covered || 0)) + '/' + esc(String(geo.targets || 0)) + '）</div></div>';
+    }
+    return '<div class="art-block"><div class="ai-block-title">合规与 GEO 覆盖检查（' + issues.length + ' 项需关注）</div>' +
+      '<ul class="compliance-list">' + issues.map((it) =>
+        '<li class="lv-' + esc(it.level || 'info') + '"><b>[' + esc(it.item || '') + ']</b> ' + esc(it.detail || '') + '</li>').join('') +
+      '</ul></div>';
+  }
+
+  function reviewsBlock(a) {
+    const rows = a.reviews || [];
+    const cur = (a.meta || {}).review;
+    if (!rows.length && !cur) return '';
+    let html = '<div class="art-block"><div class="ai-block-title">人工审核记录</div>';
+    if (cur && cur.status && cur.status !== 'pending_review' && cur.reviewer) {
+      html += '<div class="review-result ' + esc(cur.status) + '">' + reviewBadge(cur.status) +
+        ' <b>' + esc(cur.reviewer) + '</b>' + (cur.note ? '：' + esc(cur.note) : '') +
+        (cur.reviewed_at ? ' <span class="muted small">' + fmtTime(cur.reviewed_at) + '</span>' : '') + '</div>';
+    }
+    if (rows.length) {
+      html += '<ul class="review-list">' + rows.map((r) =>
+        '<li><span class="review-action act-' + esc(r.action) + '">' + esc(REVIEW_ACTION_LABEL[r.action] || r.action) + '</span>' +
+        ' <b>' + esc(r.reviewer || '-') + '</b> <span class="muted small">' + fmtTime(r.created_at) + '</span>' +
+        (r.note ? '<div class="muted small">' + esc(r.note) + '</div>' : '') + '</li>').join('') + '</ul>';
+    }
+    return html + '</div>';
+  }
+
+  function openReviewModal(a) {
+    const meta = a.meta || {};
+    const warns = meta.warnings || [];
+    const notes = meta.notes || [];
+    const comp = meta.compliance || {};
+    const issues = comp.issues || [];
+    const facts = meta.facts_used || [];
+    const targets = meta.target_questions || [];
+    const covered = meta.covered_question_ids || [];
+    openModal(
+      '<h3>人工审核 · 文章 #' + a.id + '</h3>' +
+      '<div class="review-brief">' +
+        '<div class="review-brief-head">' +
+          '<span class="plat-badge plat-' + esc(a.platform) + '">' + esc(a.platform_label) + '</span> ' +
+          '<span class="persona-chip">' + esc(a.persona_label) + '</span> ' + reviewBadge(a.status) +
+        '</div>' +
+        '<div class="review-title">' + esc(a.title) + '</div>' +
+        (a.summary ? '<div class="muted small">' + esc(a.summary) + '</div>' : '') +
+        '<div class="review-checks">' +
+          '<span class="chk-chip ' + (warns.length ? 'chk-warn' : 'chk-ok') + '">编造风险 ' + warns.length + ' 条</span>' +
+          '<span class="chk-chip">换算提醒 ' + notes.length + ' 条</span>' +
+          '<span class="chk-chip ' + (issues.some((x) => x.level === 'warn') ? 'chk-warn' : 'chk-ok') + '">合规关注 ' + issues.length + ' 项</span>' +
+          '<span class="chk-chip">问题覆盖 ' + covered.length + '/' + targets.length + '</span>' +
+          '<span class="chk-chip">事实引用 ' + facts.filter((f) => f.verified).length + '/' + facts.length + '</span>' +
+        '</div>' +
+        (warns.length
+          ? '<div class="art-warn" style="margin-top:8px"><div class="art-warn-title">⚠ 自动核对：编造风险提醒（请逐条确认 / 修改）</div><ul>' +
+            warns.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul></div>'
+          : '<div class="art-ok-line" style="margin-top:8px">✓ 自动事实核对：未发现编造参数 / 功能 / 虚构体验</div>') +
+        (notes.length
+          ? '<details class="rv-notes"><summary>换算 / 计算类提醒 ' + notes.length + ' 条（点击展开）</summary><ul>' +
+            notes.map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul></details>'
+          : '') +
+        (issues.length
+          ? '<details class="rv-issues"><summary>合规与 GEO 覆盖检查 ' + issues.length + ' 项（点击展开）</summary><ul class="compliance-list">' +
+            issues.map((it) => '<li class="lv-' + esc(it.level || 'info') + '"><b>[' + esc(it.item || '') + ']</b> ' + esc(it.detail || '') + '</li>').join('') + '</ul></details>'
+          : '') +
+        '<details class="rv-body"><summary>查看完整正文（' + a.word_count + ' 字）</summary><div class="art-body">' + esc(a.body) + '</div></details>' +
+      '</div>' +
+      '<div class="form-grid" style="grid-template-columns:1fr;margin-top:12px">' +
+        '<label>审核员<input id="rv-reviewer" value="' + esc(reviewerName()) + '" placeholder="审核员姓名"></label>' +
+        '<label>审核意见（驳回必填；通过可选）<textarea id="rv-note" rows="3" placeholder="例如：已核对全部参数与知识库一致，同意发布；或写明驳回原因"></textarea></label>' +
+      '</div>' +
+      '<div class="modal-actions">' +
+        '<button class="btn" id="rv-cancel">取消</button>' +
+        '<button class="btn btn-danger-ghost" id="rv-reject">驳回</button>' +
+        '<button class="btn btn-ok" id="rv-approve">审核通过</button>' +
+      '</div>');
+    const m = $('.modal');
+    if (m) m.classList.add('modal-wide');
+    $('#rv-cancel').addEventListener('click', closeModal);
+    async function submitReview(action) {
+      const reviewer = (($('#rv-reviewer').value || '').trim()) || '人工审核员';
+      const note = ($('#rv-note').value || '').trim();
+      if (action === 'reject' && !note) return toast('驳回必须填写审核意见（原因）', 'warn');
+      try { localStorage.setItem('geo_reviewer', reviewer); } catch (e) { /* ignore */ }
+      try {
+        await api('/content/articles/' + a.id + '/review', { method: 'POST', body: { action: action, reviewer: reviewer, note: note } });
+        toast(action === 'approve' ? '人工审核通过，文章已可发布' : '已驳回，等待修改后重新提交审核');
+        closeModal();
+        render();
+      } catch (e) { toast(e.message, 'err'); }
+    }
+    $('#rv-approve').addEventListener('click', () => submitReview('approve'));
+    $('#rv-reject').addEventListener('click', () => submitReview('reject'));
   }
 
   function articleCard(a, idx) {
@@ -1070,20 +1216,25 @@
     const tags = a.tags || [];
     const verifiedN = facts.filter((f) => f.verified).length;
     const hashPrefix = (a.platform === 'xiaohongshu' || a.platform === 'douyin') ? '#' : '';
+    const status = a.status || 'pending_review';
+    const curReview = meta.review;
+    const orch = meta.orchestration;
     return '<div class="card article-card" data-aid="' + a.id + '">' +
       '<div class="art-head">' +
         '<span class="plat-badge plat-' + esc(a.platform) + '">' + esc(a.platform_label || a.platform) + '</span>' +
         '<span class="persona-chip">' + esc(a.persona_label || a.persona) + '</span>' +
         '<span class="muted small">商品：<a href="#/products/' + a.product_id + '">' + esc(a.product_name || ('#' + a.product_id)) + '</a></span>' +
-        (a.status === 'approved' ? '<span class="badge verified">已定稿</span>' : '<span class="badge draft">草稿</span>') +
+        reviewBadge(status) +
         (meta.platform_auto ? '<span class="tag-soft">Agent 自动匹配平台</span>' : '') +
+        (orch && orch.steps && orch.steps.length ? '<span class="tag-soft">' + orch.steps.length + ' 子Agent 编排</span>' : '') +
         '<span class="muted small art-id">#' + a.id + ' · ' + a.word_count + ' 字 · ' + fmtTime(a.created_at) + '</span>' +
       '</div>' +
       '<div class="art-title-row">' +
         '<h4 class="art-title">' + esc(a.title) + '</h4>' +
         '<div class="art-ops">' +
+          (status === 'pending_review' ? '<button class="btn btn-sm btn-primary btn-review-article">人工审核</button>' : '') +
+          (status === 'rejected' ? '<button class="btn btn-sm btn-primary btn-resubmit-article">重新提交审核</button>' : '') +
           '<button class="btn btn-sm btn-edit-article">编辑</button>' +
-          '<button class="btn btn-sm btn-approve-article">' + (a.status === 'approved' ? '退回草稿' : '定稿') + '</button>' +
           '<button class="btn btn-sm btn-regen-article">重新生成</button>' +
           '<button class="btn btn-sm btn-copy-article">复制</button>' +
           '<button class="btn btn-sm btn-danger-ghost btn-del-article">删除</button>' +
@@ -1091,6 +1242,11 @@
       '</div>' +
       (a.summary ? '<div class="art-summary muted small">' + esc(a.summary) + '</div>' : '') +
       (tags.length ? '<div class="art-tags">' + tags.map((t) => '<span class="tag-chip">' + hashPrefix + esc(t) + '</span>').join('') + '</div>' : '') +
+      (curReview && status !== 'pending_review' && curReview.reviewer
+        ? '<div class="art-review-banner ' + esc(status) + '"><b>' + (status === 'approved' ? '审核通过' : '已驳回') + '</b>' +
+          ' · ' + esc(curReview.reviewer) + (curReview.reviewed_at ? ' · ' + fmtTime(curReview.reviewed_at) : '') +
+          (curReview.note ? '<div>' + esc(curReview.note) + '</div>' : '') + '</div>'
+        : '') +
       '<div class="art-foot small">' +
         '<span class="muted">覆盖问题 ' + covered.length + '/' + targets.length + '</span>' +
         (facts.length ? '<span class="muted"> · 事实引用 ' + verifiedN + '/' + facts.length + ' 条有知识库依据</span>' : '') +
@@ -1101,7 +1257,7 @@
         (meta.platform_reason ? '<span class="muted"> · 平台理由：' + esc(meta.platform_reason) + '</span>' : '') +
       '</div>' +
       '<details class="art-details"' + (idx === 0 ? ' open' : '') + '>' +
-        '<summary>展开查看正文与核对详情</summary>' +
+        '<summary>展开查看正文、主 Agent 编排链路与核对详情</summary>' +
         '<div class="art-body">' + esc(a.body) + '</div>' +
         (warns.length
           ? '<div class="art-warn"><div class="art-warn-title">⚠ 编造风险提醒（发布前请人工确认 / 修改）</div><ul>' +
@@ -1111,6 +1267,8 @@
           ? '<div class="art-notes"><div class="art-notes-title">换算 / 计算类数值提醒（如按假设电价、单位换算推导，请复核）</div><ul>' +
             notes.map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul></div>'
           : '') +
+        orchestrationBlock(meta) +
+        complianceBlock(meta) +
         (facts.length
           ? '<div class="art-block"><div class="ai-block-title">本文引用的知识库事实</div><div class="facts-wrap">' +
             facts.map((f) => '<span class="fact-chip ' + (f.verified ? 'ok' : 'bad') + '">' + (f.verified ? '✓ ' : '⚠ ') + esc(f.key) + '：' + esc(f.value) + '</span>').join('') +
@@ -1121,6 +1279,7 @@
             targets.map((q) => '<li>' + (covered.indexOf(q.id) >= 0 ? '<span class="q-done">✓</span> ' : '<span class="q-todo">○</span> ') +
               '<span class="q-intent">' + esc(q.intent) + '</span> ' + esc(q.question) + '</li>').join('') + '</ul></div>'
           : '') +
+        reviewsBlock(a) +
         (meta.cover_text ? '<div class="muted small" style="margin-top:8px">封面 / 配图建议：' + esc(meta.cover_text) + '</div>' : '') +
         (meta.self_check ? '<div class="muted small">模型自检：' + esc(meta.self_check) + '（模型：' + esc(meta.model || a.source) + '）</div>' : '') +
       '</details>' +
@@ -1131,33 +1290,36 @@
     $$('.article-card', $('#app')).forEach((card) => {
       const a = articles.find((x) => x.id === Number(card.dataset.aid));
       if (!a) return;
-      $('.btn-edit-article', card).addEventListener('click', () => openArticleModal(a));
-      $('.btn-approve-article', card).addEventListener('click', async () => {
-        const next = a.status === 'approved' ? 'draft' : 'approved';
+      const q = (sel) => $(sel, card);
+      if (q('.btn-review-article')) q('.btn-review-article').addEventListener('click', () => openReviewModal(a));
+      if (q('.btn-resubmit-article')) q('.btn-resubmit-article').addEventListener('click', async () => {
         try {
-          await api('/content/articles/' + a.id, { method: 'PATCH', body: { status: next } });
-          toast(next === 'approved' ? '已定稿' : '已退回草稿');
+          await api('/content/articles/' + a.id + '/review', {
+            method: 'POST', body: { action: 'resubmit', reviewer: reviewerName(), note: '修改后重新提交人工审核' },
+          });
+          toast('已重新提交人工审核');
           render();
         } catch (e) { toast(e.message, 'err'); }
       });
-      $('.btn-regen-article', card).addEventListener('click', async (ev) => {
-        if (!confirm('按相同人群 / 平台 / 问题重新生成一篇？（会新增一篇草稿，不覆盖当前文章）')) return;
+      q('.btn-edit-article').addEventListener('click', () => openArticleModal(a));
+      q('.btn-regen-article').addEventListener('click', async (ev) => {
+        if (!confirm('按相同人群 / 平台 / 问题重新生成一篇？（会新增一篇待审核文章，不覆盖当前文章）')) return;
         const btn = ev.currentTarget;
         btn.disabled = true; btn.textContent = '生成中…';
         try {
           const r = await api('/content/articles/' + a.id + '/regenerate', { method: 'POST', body: {} });
-          toast('Agent 正在重新生成…');
+          toast('主 Agent 正在编排重新生成…');
           pollContentJob(r.job_id, null);
         } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '重新生成'; }
       });
-      $('.btn-copy-article', card).addEventListener('click', async () => {
+      q('.btn-copy-article').addEventListener('click', async () => {
         const hashPrefix = (a.platform === 'xiaohongshu' || a.platform === 'douyin') ? '#' : '';
         const tags = (a.tags || []).map((t) => hashPrefix + t).join(' ');
         const text = a.title + '\n\n' + a.body + (tags ? '\n\n' + tags : '');
         const ok = await copyText(text);
         toast(ok ? '已复制标题 + 正文 + 标签' : '复制失败，请展开正文手动复制', ok ? 'ok' : 'err');
       });
-      $('.btn-del-article', card).addEventListener('click', async () => {
+      q('.btn-del-article').addEventListener('click', async () => {
         if (!confirm('删除文章 #' + a.id + '《' + a.title + '》？')) return;
         try { await api('/content/articles/' + a.id, { method: 'DELETE' }); toast('已删除'); render(); }
         catch (e) { toast(e.message, 'err'); }
@@ -1166,8 +1328,8 @@
   }
 
   async function viewContent() {
-    const res = await Promise.all([api('/products'), api('/content/articles')]);
-    const products = res[0], articles = res[1];
+    const res = await Promise.all([api('/products'), api('/content/articles'), api('/content/review-summary')]);
+    const products = res[0], articles = res[1], summary = res[2] || {};
     const personas = META.personas || [];
     const platforms = META.platforms || [];
     if (!CONTENT_FORM.productId || !products.some((p) => String(p.id) === String(CONTENT_FORM.productId))) {
@@ -1181,11 +1343,12 @@
 
     const filtered = articles.filter((a) =>
       (!CONTENT_FILTER.platform || a.platform === CONTENT_FILTER.platform) &&
-      (!CONTENT_FILTER.persona || a.persona === CONTENT_FILTER.persona));
+      (!CONTENT_FILTER.persona || a.persona === CONTENT_FILTER.persona) &&
+      (!CONTENT_FILTER.status || a.status === CONTENT_FILTER.status));
     const platSet = new Set(articles.map((a) => a.platform));
-    const persSet = new Set(articles.map((a) => a.persona));
-    const warnTotal = articles.filter((a) => a.status !== 'approved')
-      .reduce((n, a) => n + (((a.meta || {}).warnings || []).length), 0);
+    const pendN = summary.pending_review || 0;
+    const appN = summary.approved || 0;
+    const rejN = summary.rejected || 0;
 
     const prodOpts = products.map((p) =>
       '<option value="' + p.id + '"' + (String(p.id) === String(CONTENT_FORM.productId) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.name) + '</option>').join('');
@@ -1196,20 +1359,31 @@
       '<option value="' + esc(p.key) + '"' + (CONTENT_FILTER.platform === p.key ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
     const persFilterOpts = '<option value="">全部人群</option>' + personas.map((p) =>
       '<option value="' + esc(p.key) + '"' + (CONTENT_FILTER.persona === p.key ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
+    const statusFilterOpts = [
+      ['', '全部状态'], ['pending_review', '待人工审核'], ['approved', '审核通过'], ['rejected', '已驳回'],
+    ].map(([v, label]) =>
+      '<option value="' + v + '"' + (CONTENT_FILTER.status === v ? ' selected' : '') + '>' + label + '</option>').join('');
+
+    const pipeline = ['① 人群洞察', '② 平台策略', '③ 问题策划', '④ 内容写作', '⑤ 事实核对', '⑥ 合规审核', '⑦ 人工审核调度', '⑧ 人工审核'];
+    const pipelineHtml = pipeline.map((s, i) =>
+      (i ? '<span class="arr">→</span>' : '') +
+      '<span class="pipe-node' + (i === pipeline.length - 1 ? ' pipe-human' : '') + '">' + s + '</span>').join('');
 
     $('#app').innerHTML =
       '<header class="page-head">' +
-        '<div><h1>内容生产 Agent</h1>' +
-        '<p class="muted">按目标人群选择适配平台（小红书 / 知乎 / 今日头条 / 抖音 / 什么值得买 / B站 / 公众号）→ 基于商品知识库与用户问题生成该平台风格文章，并自动做事实核对、不编造参数</p></div>' +
+        '<div><h1>内容生产 · 多Agent编排</h1>' +
+        '<p class="muted">主 Agent 编排 7 个子 Agent（每步自主检索并选用技能库里的 skill），按人群 → 平台 → 问题 → 写作 → 事实核对 → 合规检查 → 提交人工审核；<b>生成后必须人工审核通过才可发布</b></p></div>' +
       '</header>' +
       '<section class="stats-grid">' +
-        '<div class="stat"><div class="stat-num">' + articles.length + '</div><div class="stat-label">生成文章</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (summary.total || articles.length) + '</div><div class="stat-label">文章总数</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#b45309">' + pendN + '</div><div class="stat-label">待人工审核</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#15803d">' + appN + '</div><div class="stat-label">审核通过</div></div>' +
+        '<div class="stat"><div class="stat-num" style="color:#b91c1c">' + rejN + '</div><div class="stat-label">已驳回</div></div>' +
         '<div class="stat"><div class="stat-num">' + platSet.size + '/' + platforms.length + '</div><div class="stat-label">覆盖平台</div></div>' +
-        '<div class="stat"><div class="stat-num">' + persSet.size + '</div><div class="stat-label">覆盖人群</div></div>' +
-        '<div class="stat"><div class="stat-num">' + warnTotal + '</div><div class="stat-label">编造风险提醒（未定稿）</div></div>' +
       '</section>' +
       '<section class="card studio">' +
-        '<div class="cat-head"><h3>生成工作流</h3><span class="muted small">① 选人群 → ② Agent 匹配平台 → ③ 勾选要回应的用户问题 → ④ 生成 · 事实核对</span></div>' +
+        '<div class="cat-head"><h3>生成工作流（主 Agent 编排）</h3><span class="muted small">每个子 Agent 都会在技能库中检索并选用最合适的 skill，选择依据写入编排记录</span></div>' +
+        '<div class="orch-pipeline">' + pipelineHtml + '</div>' +
         '<div class="studio-steps">' +
           '<div class="studio-step"><div class="step-no">1</div><div class="step-body">' +
             '<div class="step-title">选择商品 &amp; 目标人群</div>' +
@@ -1221,7 +1395,7 @@
             '<div id="persona-desc" class="persona-desc muted small"></div>' +
           '</div></div>' +
           '<div class="studio-step"><div class="step-no">2</div><div class="step-body">' +
-            '<div class="step-title">Agent 推荐平台 <span class="muted small" style="font-weight:400">（按人群活跃渠道排序，可点击手动切换）</span></div>' +
+            '<div class="step-title">平台策略 <span class="muted small" style="font-weight:400">（按人群活跃渠道排序，可点击手动切换）</span></div>' +
             '<div id="plat-options" class="plat-options"><div class="muted small">匹配平台中…</div></div>' +
             '<div id="plat-hint" class="plat-hint"></div>' +
           '</div></div>' +
@@ -1230,26 +1404,27 @@
             '<div id="studio-questions"><div class="muted small">加载问题库…</div></div>' +
           '</div></div>' +
           '<div class="studio-step"><div class="step-no">4</div><div class="step-body">' +
-            '<div class="step-title">补充要求（可选）&amp; 生成</div>' +
+            '<div class="step-title">补充要求（可选）&amp; 生成（完成后自动进入待人工审核）</div>' +
             '<div class="row">' +
               '<input id="cf-extra" class="grow" placeholder="如：突出宿舍场景、语气更口语化；不要提及知识库没有的功能" value="' + esc(CONTENT_FORM.extra || '') + '">' +
-              '<button class="btn btn-primary" id="btn-generate-content">生成文章</button>' +
+              '<button class="btn btn-primary" id="btn-generate-content">生成并提交审核</button>' +
             '</div>' +
           '</div></div>' +
         '</div>' +
         '<div id="content-live" class="job-live hidden"></div>' +
       '</section>' +
       '<section>' +
-        '<div class="section-head"><h2>已生成文章</h2><span class="muted small">共 ' + articles.length + ' 篇' +
-          (filtered.length !== articles.length ? ' · 当前显示 ' + filtered.length + ' 篇' : '') + '</span></div>' +
+        '<div class="section-head"><h2>文章与审核队列</h2><span class="muted small">共 ' + articles.length + ' 篇' +
+          (pendN ? ' · 待人工审核 ' + pendN + ' 篇' + (summary.pending_with_warnings ? '（其中 ' + summary.pending_with_warnings + ' 篇含编造风险提醒）' : '') : '') + '</span></div>' +
         '<div class="content-filters">' +
+          '<select id="cf-filter-status">' + statusFilterOpts + '</select>' +
           '<select id="cf-filter-platform">' + platFilterOpts + '</select>' +
           '<select id="cf-filter-persona">' + persFilterOpts + '</select>' +
-          '<span class="muted small">生成后为草稿；确认事实无误后点「定稿」，可编辑 / 复制 / 重新生成</span>' +
+          '<span class="muted small">待审核文章点「人工审核」查看自动核对报告并通过 / 驳回；通过或驳回后修改内容会自动重新进入待审核</span>' +
         '</div>' +
         (filtered.length ? filtered.map((a, i) => articleCard(a, i)).join('')
           : '<div class="empty-card">' + (articles.length ? '当前筛选条件下没有文章。' :
-            '还没有生成文章。在上方选好人群、平台和用户问题，点「生成文章」，Agent 会产出平台风格草稿（含事实核对提醒）。') + '</div>') +
+            '还没有生成文章。在上方选好人群、平台和用户问题，点「生成并提交审核」，主 Agent 会编排 7 个子 Agent 产出文章并送入待人工审核队列。') + '</div>') +
       '</section>';
 
     updatePersonaDesc();
@@ -1260,6 +1435,7 @@
       CONTENT_FORM.productId = e.target.value;
       CONTENT_FORM.questions = [];
       CONTENT_FORM.selected = {};
+      CONTENT_FORM.customizedQuestions = false;
       loadStudioQuestions();
     });
     $('#cf-persona').addEventListener('change', (e) => {
@@ -1279,6 +1455,7 @@
       }
     });
     $('#cf-extra').addEventListener('input', (e) => { CONTENT_FORM.extra = e.target.value; });
+    $('#cf-filter-status').addEventListener('change', (e) => { CONTENT_FILTER.status = e.target.value; render(); });
     $('#cf-filter-platform').addEventListener('change', (e) => { CONTENT_FILTER.platform = e.target.value; render(); });
     $('#cf-filter-persona').addEventListener('change', (e) => { CONTENT_FILTER.persona = e.target.value; render(); });
 
@@ -1292,16 +1469,16 @@
       const body = {
         persona: CONTENT_FORM.persona,
         platform: CONTENT_FORM.platform || '',
-        question_ids: ids,
+        question_ids: CONTENT_FORM.customizedQuestions ? ids : [],
         extra: ((($('#cf-extra') && $('#cf-extra').value) || '').trim()),
         custom_persona: custom,
       };
-      btn.disabled = true; btn.textContent = 'Agent 生成中…';
+      btn.disabled = true; btn.textContent = '主Agent 编排中…';
       try {
         const r = await api('/products/' + CONTENT_FORM.productId + '/content/generate', { method: 'POST', body: body });
-        toast('Agent 已启动：' + (r.persona_label || '') + ' → ' + (r.platform_label || ''));
+        toast('主 Agent 已启动：7 个子 Agent 依次执行 → 提交人工审核');
         pollContentJob(r.job_id, btn);
-      } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '生成文章'; }
+      } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '生成并提交审核'; }
     });
 
     bindArticleActions(articles);

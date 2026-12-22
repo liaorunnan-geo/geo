@@ -375,3 +375,54 @@ input:focus, textarea:focus, select:focus { border-color: var(--primary); box-sh
 .content-filters { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
 .content-filters select { width: 170px; }
 .modal.modal-wide { max-width: 820px; }
+
+/* 模块四升级：主Agent编排 + 子Agent技能选择 + 人工审核 */
+.badge.approved { background: var(--ok-weak); color: var(--ok); }
+.orch-pipeline {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 14px;
+  padding: 9px 12px; background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; font-size: 12px;
+}
+.pipe-node { background: #fff; border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; white-space: nowrap; }
+.pipe-node.pipe-human { background: #fffbeb; border-color: #fcd34d; color: #92400e; font-weight: 600; }
+.orch-pipeline .arr { color: #94a3b8; font-weight: 600; }
+.orch-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.orch-step {
+  display: flex; gap: 8px; align-items: flex-start; background: #f8fafc; border: 1px solid var(--border);
+  border-radius: 8px; padding: 7px 10px; font-size: 12px;
+}
+.step-ord {
+  flex: 0 0 20px; width: 20px; height: 20px; border-radius: 50%; background: var(--primary); color: #fff;
+  font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 1px;
+}
+.step-main { flex: 1; min-width: 0; line-height: 1.55; }
+.skill-chip { display: inline-block; background: #eef2ff; color: #3730a3; border-radius: 6px; padding: 0 7px; font-size: 12px; }
+.skill-score { display: inline-block; margin-left: 6px; font-size: 11px; color: #15803d; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 999px; padding: 0 7px; }
+.art-ok-line { color: #15803d; font-size: 12px; }
+.compliance-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.compliance-list li.lv-warn { color: #b45309; }
+.compliance-list li.lv-info { color: #475569; }
+.art-review-banner {
+  margin: 6px 0 2px; padding: 8px 12px; border-radius: 8px; font-size: 12px; line-height: 1.6;
+  border: 1px solid var(--border); background: #f8fafc; color: #334155;
+}
+.art-review-banner.approved { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
+.art-review-banner.rejected { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.review-brief { border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; background: #f8fafc; font-size: 13px; line-height: 1.65; }
+.review-brief-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+.review-title { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
+.review-checks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chk-chip { font-size: 12px; border: 1px solid var(--border); background: #fff; color: #475569; border-radius: 999px; padding: 1px 9px; }
+.chk-chip.chk-warn { background: #fffbeb; border-color: #fcd34d; color: #92400e; font-weight: 600; }
+.chk-chip.chk-ok { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
+.rv-notes, .rv-issues, .rv-body { margin-top: 8px; font-size: 12px; }
+.rv-notes summary, .rv-issues summary, .rv-body summary { cursor: pointer; color: var(--primary); }
+.rv-notes ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; color: #475569; }
+.rv-issues .compliance-list { margin-top: 6px; }
+.rv-body .art-body { max-height: 280px; }
+.review-result { font-size: 12px; margin-bottom: 6px; }
+.review-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
+.review-list li { border-left: 2px solid var(--border); padding-left: 8px; line-height: 1.55; }
+.review-action { display: inline-block; font-size: 11px; border-radius: 999px; padding: 0 7px; font-weight: 600; }
+.review-action.act-approve { background: var(--ok-weak); color: var(--ok); }
+.review-action.act-reject { background: var(--danger-weak); color: var(--danger); }
+.review-action.act-resubmit, .review-action.act-submit { background: var(--primary-weak); color: var(--primary-dark); }

@@ -159,3 +159,18 @@ class ContentArticle(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     product = relationship("Product", back_populates="articles")
+    reviews = relationship("ContentReview", back_populates="article", cascade="all, delete-orphan")
+
+
+class ContentReview(Base):
+    """人工审核记录（模块四升级）：每篇文章的提交/通过/驳回/重新提交全部留痕。"""
+    __tablename__ = "content_reviews"
+
+    id = Column(Integer, primary_key=True)
+    article_id = Column(Integer, ForeignKey("content_articles.id", ondelete="CASCADE"), index=True, nullable=False)
+    action = Column(String(32), nullable=False)            # submit / approve / reject / resubmit
+    reviewer = Column(String(64), default="人工审核员")
+    note = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+
+    article = relationship("ContentArticle", back_populates="reviews")

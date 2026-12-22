@@ -102,3 +102,9 @@ class ContentUpdate(BaseModel):
     tags: Optional[list[str]] = None
     summary: Optional[str] = None
     status: Optional[str] = None
+
+
+class ContentReviewRequest(BaseModel):
+    action: str                 # approve 通过 / reject 驳回 / resubmit 重新提交审核
+    reviewer: str = ""
+    note: str = ""

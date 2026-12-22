@@ -547,6 +547,13 @@ def _resolve_persona(options: dict) -> dict:
 
 
 def run_content_job(job_id: int):
+    """兼容入口：委托主 Agent（orchestrator）编排多子 Agent 流水线并提交人工审核。"""
+    from . import orchestrator
+    orchestrator.run_content_job(job_id)
+
+
+def _legacy_run_content_job(job_id: int):
+    """旧版单 Agent 生成入口（已由 orchestrator 取代，保留仅作参考）。"""
     db = SessionLocal()
     job = db.get(CollectionJob, job_id)
     if not job:

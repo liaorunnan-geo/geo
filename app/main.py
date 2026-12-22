@@ -19,20 +19,22 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
-from .agent import ai_analyzer, content_writer, pipeline, question_miner
-from .db import Base, engine, get_db
+from .agent import ai_analyzer, content_writer, orchestrator, pipeline, question_miner, skills
+from .db import Base, SessionLocal, engine, get_db
 from .models import (
     AiAnalysisRun,
     AuditLog,
     CollectionJob,
     ContentArticle,
+    ContentReview,
     Product,
     ProductEvidence,
     ProductParam,
     UserQuestion,
+    utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.3.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.4.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -56,6 +58,13 @@ AUDIT_ACTIONS = {
 async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
     os.makedirs(pipeline.UPLOADS_DIR, exist_ok=True)
+    # 模块四升级：新流程「生成即待人工审核」，旧版遗留 draft 统一迁移进待审核队列
+    with SessionLocal() as s:
+        migrated = (s.query(ContentArticle)
+                    .filter(ContentArticle.status == "draft")
+                    .update({ContentArticle.status: "pending_review"}, synchronize_session=False))
+        if migrated:
+            s.commit()
     yield
 
 
@@ -82,7 +91,8 @@ def info():
         "repo": "https://github.com/liaorunnan/geo",
         "version": APP_VERSION,
         "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
-                      "/api/questions", "/api/ai-analysis/runs", "/api/content/articles", "/api/stats"],
+                      "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",
+                      "/api/content/review-queue", "/api/content/skills", "/api/stats"],
     }
 
 
@@ -613,9 +623,23 @@ def delete_ai_run(rid: int, db: Session = Depends(get_db)):
     db.commit()
 
 
-# ---------------------------------------------------------------- 内容生产（模块四：人群 → 平台 → 文章）
+# ---------------------------------------------------------------- 内容生产（模块四：主Agent编排子Agent → 人工审核）
+
+REVIEW_ACTION_LABELS = {
+    "submit": "提交审核", "approve": "审核通过", "reject": "驳回", "resubmit": "重新提交审核",
+}
+
+
+def review_dict(r: ContentReview) -> dict:
+    return {
+        "id": r.id, "article_id": r.article_id, "action": r.action,
+        "action_label": REVIEW_ACTION_LABELS.get(r.action, r.action),
+        "reviewer": r.reviewer or "", "note": r.note or "", "created_at": _iso(r.created_at),
+    }
+
 
 def article_dict(a: ContentArticle, product_name: str = "") -> dict:
+    reviews = sorted(list(a.reviews or []), key=lambda r: r.id or 0, reverse=True)
     d = {
         "id": a.id, "product_id": a.product_id, "product_name": product_name or "",
         "persona": a.persona, "persona_label": a.persona_label or "",
@@ -623,7 +647,8 @@ def article_dict(a: ContentArticle, product_name: str = "") -> dict:
         "title": a.title or "", "body": a.body or "",
         "tags": _j(a.tags_json, []), "summary": a.summary or "",
         "word_count": a.word_count or 0, "source": a.source or "llm",
-        "status": a.status or "draft", "meta": _j(a.meta_json, {}),
+        "status": a.status or "pending_review", "meta": _j(a.meta_json, {}),
+        "reviews": [review_dict(r) for r in reviews],
         "created_at": _iso(a.created_at), "updated_at": _iso(a.updated_at),
     }
     return d
@@ -634,6 +659,30 @@ def _get_article_or_404(db: Session, aid: int) -> ContentArticle:
     if not a:
         raise HTTPException(404, "文章不存在")
     return a
+
+
+def _set_review_meta(a: ContentArticle, status: str, reviewer: str, note: str, now):
+    meta = _j(a.meta_json, {})
+    meta["review"] = {"status": status, "reviewer": reviewer, "note": note, "reviewed_at": _iso(now)}
+    hr = meta.get("human_review") if isinstance(meta.get("human_review"), dict) else {}
+    hr.update({"status": status, "reviewer": reviewer, "review_note": note, "reviewed_at": _iso(now)})
+    meta["human_review"] = hr
+    a.meta_json = json.dumps(meta, ensure_ascii=False)
+
+
+def _enter_review_queue(db: Session, a: ContentArticle, reviewer: str, note: str, action: str = "resubmit"):
+    """把文章重新送入「待人工审核」队列并记录审核流水。"""
+    now = utcnow()
+    a.status = "pending_review"
+    rec = ContentReview(article_id=a.id, action=action, reviewer=reviewer, note=note, created_at=now)
+    db.add(rec)
+    meta = _j(a.meta_json, {})
+    meta["review"] = {"status": "pending_review", "submitted_by": reviewer, "submitted_note": note, "submitted_at": _iso(now)}
+    hr = meta.get("human_review") if isinstance(meta.get("human_review"), dict) else {}
+    hr.update({"status": "pending_review", "submitted_by": reviewer, "submitted_at": _iso(now)})
+    meta["human_review"] = hr
+    a.meta_json = json.dumps(meta, ensure_ascii=False)
+    return rec
 
 
 @app.get("/api/content/recommend")
@@ -693,12 +742,15 @@ def generate_content(
     db.add(job)
     db.commit()
     db.refresh(job)
-    background_tasks.add_task(content_writer.run_content_job, job.id)
+    background_tasks.add_task(orchestrator.run_content_job, job.id)
     return {
         "job_id": job.id, "status": job.status,
         "persona": persona, "persona_label": plabel,
         "platform": resolved_platform,
         "platform_label": plat_label, "platform_auto": platform_auto,
+        "orchestrator": skills.ORCHESTRATOR,
+        "subagents": [a["name"] for a in skills.AGENTS],
+        "human_review_required": True,
     }
 
 
@@ -729,33 +781,124 @@ def get_article(aid: int, db: Session = Depends(get_db)):
 @app.patch("/api/content/articles/{aid}")
 def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(get_db)):
     a = _get_article_or_404(db, aid)
+    if body.status is not None:
+        raise HTTPException(400, "状态变更请通过人工审核接口：POST /api/content/articles/{id}/review")
+    changed = False
     if body.title is not None:
         t = body.title.strip()
         if not t:
             raise HTTPException(400, "标题不能为空")
-        a.title = t[:150]
+        t = t[:150]
+        if t != (a.title or ""):
+            a.title = t
+            changed = True
     if body.body is not None:
         b = body.body.strip()
         if not b:
             raise HTTPException(400, "正文不能为空")
-        a.body = b
-        a.word_count = content_writer._count_words(b)
+        if b != (a.body or ""):
+            a.body = b
+            a.word_count = content_writer._count_words(b)
+            changed = True
     if body.tags is not None:
         tags = []
         for x in body.tags:
             s = str(x or "").strip().lstrip("#").strip()
             if s and s not in tags:
                 tags.append(s[:40])
-        a.tags_json = json.dumps(tags[:10], ensure_ascii=False)
+        tags = tags[:10]
+        if tags != _j(a.tags_json, []):
+            a.tags_json = json.dumps(tags, ensure_ascii=False)
+            changed = True
     if body.summary is not None:
-        a.summary = body.summary.strip()[:300]
-    if body.status is not None:
-        if body.status not in ("draft", "approved"):
-            raise HTTPException(400, "status 仅支持 draft / approved")
-        a.status = body.status
+        s = body.summary.strip()[:300]
+        if s != (a.summary or ""):
+            a.summary = s
+            changed = True
+    # 审核通过/驳回后若修改了内容 → 自动重新进入「待人工审核」队列，不能绕过审核
+    if changed and a.status in ("approved", "rejected"):
+        _enter_review_queue(db, a, "系统", "内容修改后自动重新提交人工审核", action="resubmit")
     db.commit()
     db.refresh(a)
-    return article_dict(a, db.get(Product, a.product_id).name if db.get(Product, a.product_id) else "")
+    p = db.get(Product, a.product_id)
+    return article_dict(a, p.name if p else "")
+
+
+@app.post("/api/content/articles/{aid}/review")
+def review_article(aid: int, body: schemas.ContentReviewRequest, db: Session = Depends(get_db)):
+    """人工审核动作：approve 通过 / reject 驳回（必填意见）/ resubmit 驳回后重新提交。"""
+    a = _get_article_or_404(db, aid)
+    action = (body.action or "").strip()
+    reviewer = (body.reviewer or "").strip()[:60] or "人工审核员"
+    note = (body.note or "").strip()[:1000]
+    now = utcnow()
+
+    if action == "approve":
+        if a.status != "pending_review":
+            raise HTTPException(400, f"仅「待人工审核」的文章可以通过审核（当前状态：{a.status}）")
+        a.status = "approved"
+        detail = note or "人工审核通过"
+        rec = ContentReview(article_id=a.id, action="approve", reviewer=reviewer, note=detail, created_at=now)
+        db.add(rec)
+        _set_review_meta(a, "approved", reviewer, detail, now)
+    elif action == "reject":
+        if a.status != "pending_review":
+            raise HTTPException(400, f"仅「待人工审核」的文章可以驳回（当前状态：{a.status}）")
+        if not note:
+            raise HTTPException(400, "驳回必须填写审核意见（原因），便于修改或重新生成")
+        a.status = "rejected"
+        rec = ContentReview(article_id=a.id, action="reject", reviewer=reviewer, note=note, created_at=now)
+        db.add(rec)
+        _set_review_meta(a, "rejected", reviewer, note, now)
+    elif action == "resubmit":
+        if a.status != "rejected":
+            raise HTTPException(400, "仅「已驳回」的文章可以重新提交审核（修改内容也会自动重新提交）")
+        _enter_review_queue(db, a, reviewer, note or "修改后重新提交人工审核", action="resubmit")
+    else:
+        raise HTTPException(400, "action 仅支持 approve / reject / resubmit")
+
+    db.commit()
+    db.refresh(a)
+    p = db.get(Product, a.product_id)
+    return article_dict(a, p.name if p else "")
+
+
+@app.get("/api/content/articles/{aid}/reviews")
+def list_article_reviews(aid: int, db: Session = Depends(get_db)):
+    _get_article_or_404(db, aid)
+    rows = (db.query(ContentReview).filter(ContentReview.article_id == aid)
+            .order_by(ContentReview.id.desc()).all())
+    return [review_dict(r) for r in rows]
+
+
+@app.get("/api/content/review-summary")
+def content_review_summary(db: Session = Depends(get_db)):
+    rows = db.execute(select(ContentArticle.status, func.count(ContentArticle.id)).group_by(ContentArticle.status)).all()
+    counts = {r[0]: r[1] for r in rows}
+    pending = db.query(ContentArticle).filter(ContentArticle.status == "pending_review").all()
+    with_warn = sum(1 for a in pending if _j(a.meta_json, {}).get("warnings"))
+    return {
+        "total": sum(counts.values()),
+        "pending_review": counts.get("pending_review", 0),
+        "approved": counts.get("approved", 0),
+        "rejected": counts.get("rejected", 0),
+        "pending_with_warnings": with_warn,
+    }
+
+
+@app.get("/api/content/review-queue")
+def content_review_queue(db: Session = Depends(get_db)):
+    rows = (db.query(ContentArticle, Product.name)
+            .join(Product, ContentArticle.product_id == Product.id)
+            .filter(ContentArticle.status == "pending_review")
+            .order_by(ContentArticle.id.asc()).all())
+    return [article_dict(a, name) for a, name in rows]
+
+
+@app.get("/api/content/skills")
+def content_skills():
+    """主Agent / 子Agent / 技能库目录（用于说明编排与选技能规则）。"""
+    return skills.public_catalog()
 
 
 @app.post("/api/content/articles/{aid}/regenerate", status_code=201)
@@ -780,8 +923,8 @@ def regenerate_article(aid: int, background_tasks: BackgroundTasks, db: Session 
     db.add(job)
     db.commit()
     db.refresh(job)
-    background_tasks.add_task(content_writer.run_content_job, job.id)
-    return {"job_id": job.id, "status": job.status}
+    background_tasks.add_task(orchestrator.run_content_job, job.id)
+    return {"job_id": job.id, "status": job.status, "human_review_required": True}
 
 
 @app.delete("/api/content/articles/{aid}", status_code=204)
@@ -895,6 +1038,9 @@ def get_stats(db: Session = Depends(get_db)):
     questions_key = db.scalar(select(func.count(UserQuestion.id)).where(UserQuestion.is_key.is_(True))) or 0
     ai_runs_total = db.scalar(select(func.count(AiAnalysisRun.id))) or 0
     articles_total = db.scalar(select(func.count(ContentArticle.id))) or 0
+    articles_pending = db.scalar(
+        select(func.count(ContentArticle.id)).where(ContentArticle.status == "pending_review")
+    ) or 0
     return {
         "products_total": total_products,
         "products_by_status": by_status,
@@ -906,4 +1052,5 @@ def get_stats(db: Session = Depends(get_db)):
         "questions_key": questions_key,
         "ai_runs_total": ai_runs_total,
         "articles_total": articles_total,
+        "articles_pending_review": articles_pending,
     }
