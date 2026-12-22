@@ -43,6 +43,7 @@ geo/
 
 - [x] **模块一：商品信息采集与商品知识库** → http://119.29.166.205:16688 （前后端 + 采集 Agent + PG 入库 + 人工核验；设计见 `docs/module1-product-kb.md`）
 - [x] **模块二：用户问题挖掘** → 同一服务（http://119.29.166.205:16688 `#/questions`）：基于商品知识库调 LLM（qwen-plus）挖掘消费者会问 AI 的问题，7 类意图、30~50 个候选、5~10 个重点问题；设计见 `docs/module2-question-mining.md`
+- [x] **模块三：AI 推荐分析（现状摸底基线）** → 同一服务 `#/ai-analysis`：豆包 / DeepSeek / Kimi 联网实测 → 记录 AI 推荐品牌型号、推荐原因、引用网站文章、证据参数、我方缺失公开信息；首轮基线报告见 `docs/module3-ai-baseline.md`
 
 ## 兄弟项目
 
