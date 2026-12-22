@@ -142,3 +142,30 @@
 2. 在本机 Chrome 登录目标平台（小红书 / 知乎 / 今日头条 / 什么值得买；其他平台同理），登录标签页已保留
 3. 触发「浏览器发布子Agent」（可复制页面上的「复制给浏览器子Agent」指令），按发布包在 Chrome 中填稿 → 用户确认 → 发布/存草稿 → 回填链接
 4. 发布后按模块三基线复测豆包 / DeepSeek / Kimi 中品牌型号提及变化
+
+## 11. 封面制作子Agent 与本地文件上传（v0.6.0，2026-12-23）
+
+**问题**：必填封面 / 正文图片的本地文件上传被阻塞——browser skill 的合成坐标点击（`cua_click`）触发不了系统文件选择框（`<input type=file>` 需要「用户激活」）；初版只能 `draft_saved` 等人工补图。
+
+**解决（全部落在代码 Agent）**
+
+- **封面制作子Agent（cover_designer）**：发布主 Agent 新增第 3 步子 Agent（`app/agent/cover_maker.py`，技能 `publish_cover_compose`）。
+  - 按平台 `cover_spec`（smzdm 4:3 1200×900 必填 / 知乎 16:9 / 头条 4:3 / 小红书·抖音 3:4 / 公众号 16:9 必填）用 Pillow 渲染「参数快照」封面：品牌型号带 + 售价大字 + 6 张参数卡（严格取自知识库）+ 来源脚注；脏商品名自动清洗为「品牌 型号」。
+  - 接口：`GET /api/content/articles/{aid}/cover?platform=smzdm[&w=&h=]` → PNG（按需渲染）；发布包 `package.cover_api`、`meta.cover`（required/ratio/width/height/formats/generated）同步下发。
+  - 编排：发布前检查 → 发布包组装 → **封面制作** → 浏览器发布子Agent（4 子Agent）；plan 第 7 步改为 `upload_cover`（带封面下载接口与上传提示）。
+- **浏览器本地文件上传技能（publish_browser_local_upload）+ 工具 `tools/browser_upload_helper.py`**（Python 标准库 ctypes，无第三方依赖）：
+  1. `tab_focus` 切标签页 → `helper maximize/focus --pid` 把 Chrome 置前（修正 `SW_RESTORE` 会把最大化窗口还原的问题：仅最小化时才 RESTORE）；
+  2. `helper rect --pid` 取客户区尺寸换算屏幕坐标（屏幕 y = 标签页截图 y + client高 − 截图高；1080p 最大化偏移 177）；
+  3. `helper native-click <x> <y> --pid` 用 `mouse_event` 真实点击「本地上传/添加图片」→ 弹出系统「打开」对话框（class `#32770`，chrome.exe）；
+  4. `helper choose-file <本地PNG>` 用 `WM_SETTEXT` 填文件名 + `BM_CLICK` 点打开，验证对话框关闭（返回值 `ok/closed`）；
+  5. `tab_screenshot` 确认缩略图 → 界面「设为封面图 / 插入正文」落位。
+  - SKILL.md 新增 §3.1「本地文件上传（封面 / 正文配图）——原生上传流程（Windows）」，并写明失败才降级 `draft_saved`。
+- **草稿续发**：`POST /api/publish/tasks/{id}/claim` 与 `/result` 放开 `draft_saved` → 补图后重新领取（processing）→ 发布成功 → 回填 `published`；原草稿记录保留。
+- **镜像依赖**：`pillow==11.1.0`；Dockerfile 安装 `fonts-wqy-microhei`（容器内中文字体，封面渲染用）。
+
+**实测（什么值得买草稿 az8zg3e0，2026-12-23 01:50~02:00）**
+
+- `smzdm_cover.png`（1200×900 4:3）经原生上传 → 「上传图片 0 → 已上传图片 1」→ 「设为封面图」→ 编辑封面图弹窗「确认」→ 发布设置显示封面缩略图。
+- 点「发布」toast：**「正文至少添加一张图片」** → 右侧「添加图片」→ 原生点击上传 / 复用已上传图片「插入正文」→ 底部「图片: 1 张」；补填充图片说明；添加话题「电风扇选购指南」「如何挑选合适电风扇」。
+- 再次「发布」→ **「提交成功 · 可在个人中心查看内容审核状态」** → 个人中心 `smzdm.com/user/?tab=article` 显示**已发布**，链接 **https://post.smzdm.com/p/az8zg3e0/**。
+- 本地（sqlite + TestClient/http）验证：cover 接口 200 PNG（1200×900 / 600×450；非法平台 400）、4 步子 Agent 编排、plan 第 7 步 `upload_cover`、claim → draft_saved → claim → published → 再 claim 400、技能库 36（生成 23 + 发布 13）/ 发布子Agent 5。

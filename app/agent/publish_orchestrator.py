@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 
 from ..templates import PLATFORM_MAP
-from . import skills
+from . import cover_maker, skills
 
 KIND_LABELS = {
     "queued": "待发布", "processing": "发布中", "published": "已发布",
@@ -152,7 +152,8 @@ def playbook(platform_key: str) -> dict:
     pb = PUBLISH_PLAYBOOKS.get(platform_key)
     if not pb:
         raise ValueError(f"不支持的发布平台：{platform_key}")
-    return pb
+    # 平台封面规格（必填/可选、比例、尺寸、上传提示）来自封面制作模块，统一随剧本下发
+    return {**pb, "cover_spec": cover_maker.spec_for(platform_key)}
 
 
 def _fit_title(title: str, limit):
@@ -257,6 +258,7 @@ def build_package(article, platform_key: str) -> dict:
     body = (article.body or "").strip()
     tags = [str(t).strip() for t in json.loads(article.tags_json or "[]") if str(t).strip()]
     cover = (meta.get("cover_text") or "").strip() or f"{title[:24]}｜{platform_key} 发布封面建议"
+    spec = pb["cover_spec"]
     return {
         "platform": platform_key,
         "platform_label": pb["platform_name"],
@@ -271,6 +273,9 @@ def build_package(article, platform_key: str) -> dict:
         "body_limit": pb.get("body_limit"),
         "tags": tags,
         "cover_text": cover[:120],
+        "cover_spec": spec,
+        # 浏览器子Agent 从该接口下载参数快照封面 PNG（同时用于封面设置 / 正文配图）
+        "cover_api": f"/api/content/articles/{article.id}/cover?platform={platform_key}",
         "hashtag_prefix": "#" if platform_key in ("xiaohongshu", "douyin") else "",
     }
 
@@ -294,8 +299,13 @@ def generate_plan(platform_key: str, package: dict) -> list:
          "value_ref": "package.body", "detail": "填入发布包正文原文（保留换行分段），不得改写事实参数"},
         {"order": 6, "action": "fill_tags", "action_label": "填写标签/话题",
          "value": package["tags"], "detail": pb["tags_hint"]},
-        {"order": 7, "action": "attach_cover", "action_label": "封面/配图建议",
-         "value": package["cover_text"], "detail": pb["cover_hint"]},
+        {"order": 7, "action": "upload_cover", "action_label": "上传封面图（本地文件）",
+         "value": package.get("cover_api", ""),
+         "detail": (f"封面规格：{'必填' if pb['cover_spec'].get('required') else '可选'} · {pb['cover_spec'].get('ratio')} "
+                    f"{pb['cover_spec']['size'][0]}×{pb['cover_spec']['size'][1]} · {pb['cover_spec'].get('formats', '')}。"
+                    f"{pb['cover_hint']}。获取封面：GET $BASE{package.get('cover_api', '')}（下载为本地 ASCII 路径）；"
+                    "按技能「浏览器本地文件上传」用原生点击 + tools/browser_upload_helper.py 送入系统文件选择框；"
+                    "平台要求正文配图时复用已上传图片「插入正文」；仍无法上传再按降级规则存草稿")},
         {"order": 8, "action": "preview_check", "action_label": "发布前预览核对",
          "detail": "核对标题/正文/标签与发布包一致；确认无平台报错、无遗漏必填项"},
         {"order": 9, "action": "submit_publish", "action_label": "提交发布（必须人工确认）",
@@ -352,7 +362,33 @@ def prepare_publication(article, platform_key: str, account: str = "") -> dict:
                    + f" / 正文 {package['body_chars']} 字 / 标签 {len(package['tags'])} 个 / 封面建议「{package['cover_text'][:18]}」")
     steps.append(_mk_step(2, "publish_packager", sk2, pkg_summary, int((time.time() - t0) * 1000)))
 
-    # ③ 浏览器发布子Agent：检索技能库选平台技能 + 生成浏览器操作计划
+    # ③ 封面制作子Agent：按平台封面规格生成「参数快照」封面图（数据只取知识库）
+    t0 = time.time()
+    spec = pb["cover_spec"]
+    cover_api = package["cover_api"]
+    skc = skills.select_skill(
+        "cover_designer",
+        f"封面图制作 生成封面 参数快照 {pb['platform_name']} {platform_key} 标题 {article.title} "
+        f"封面图 {pb['cover_hint']}",
+    )
+    cover_meta = {
+        "required": bool(spec.get("required")), "ratio": spec.get("ratio"),
+        "width": spec["size"][0], "height": spec["size"][1],
+        "formats": spec.get("formats", ""), "note": spec.get("note", ""),
+        "api": cover_api, "generated": False,
+    }
+    try:
+        png = cover_maker.render_cover(getattr(article, "product", None), article.title, platform_key,
+                                       spec["size"][0], spec["size"][1])
+        cover_meta.update({"generated": True, "bytes": len(png)})
+        cover_summary = (f"封面图已生成（{'必填' if spec.get('required') else '可选'} · {spec.get('ratio')} "
+                         f"{spec['size'][0]}×{spec['size'][1]} · {len(png) // 1024}KB），下载：{cover_api}")
+    except Exception as e:  # 字体/依赖异常不阻塞编排：记录并允许浏览器发布时人工补图
+        cover_meta["error"] = str(e)[:160]
+        cover_summary = f"封面图生成失败（{str(e)[:80]}），浏览器发布时人工上传或按降级规则存草稿"
+    steps.append(_mk_step(3, "cover_designer", skc, cover_summary, int((time.time() - t0) * 1000)))
+
+    # ④ 浏览器发布子Agent：检索技能库选平台技能 + 生成浏览器操作计划
     t0 = time.time()
     bquery = (f"浏览器发布 目标平台 {pb['platform_name']} {platform_key} {pb['channel']} "
               f"{pb['entry_url']} {pb['channel_note']}")
@@ -361,7 +397,7 @@ def prepare_publication(article, platform_key: str, account: str = "") -> dict:
     if sk3["id"] != pb["skill_id"]:
         sk3 = skills.select_skill("browser_publisher", f"{pb['platform_name']} {pb['skill_id']}")
     plan = generate_plan(platform_key, package)
-    steps.append(_mk_step(3, "browser_publisher", sk3,
+    steps.append(_mk_step(4, "browser_publisher", sk3,
                           f"浏览器发布技能「{sk3['name']}」已选定，生成 {len(plan)} 步操作计划（发布前需人工确认）",
                           int((time.time() - t0) * 1000)))
 
@@ -369,6 +405,7 @@ def prepare_publication(article, platform_key: str, account: str = "") -> dict:
     meta = {
         "options": {"platform": platform_key, "account": account},
         "package": package,
+        "cover": cover_meta,
         "orchestration": {
             "orchestrator": skills.PUBLISH_ORCHESTRATOR,
             "steps": steps,

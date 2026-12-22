@@ -13,13 +13,22 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
-from .agent import ai_analyzer, content_writer, orchestrator, pipeline, publish_orchestrator, question_miner, skills
+from .agent import (
+    ai_analyzer,
+    content_writer,
+    cover_maker,
+    orchestrator,
+    pipeline,
+    publish_orchestrator,
+    question_miner,
+    skills,
+)
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
     AiAnalysisRun,
@@ -35,7 +44,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.5.2")
+APP_VERSION = os.getenv("APP_VERSION", "0.6.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -988,6 +997,30 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
     return publication_dict(pub)
 
 
+@app.get("/api/content/articles/{aid}/cover")
+def get_article_cover(aid: int, platform: str = "", w: int = 0, h: int = 0, db: Session = Depends(get_db)):
+    """封面制作子Agent 产物：按平台封面规格渲染「参数快照」PNG（数据只取知识库），浏览器发布子Agent 下载上传。"""
+    a = _get_article_or_404(db, aid)
+    pkey = (platform or a.platform or "smzdm").strip()
+    if pkey not in templates.PLATFORM_MAP:
+        raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+    spec = cover_maker.spec_for(pkey)
+    width = max(300, min(2400, int(w) if w else int(spec["size"][0])))
+    height = max(200, min(2400, int(h) if h else int(spec["size"][1])))
+    try:
+        png = cover_maker.render_cover(a.product, a.title, pkey, width, height)
+    except Exception as e:  # 字体 / Pillow 缺失等
+        raise HTTPException(500, f"封面图生成失败：{e}")
+    return Response(
+        content=png,
+        media_type="image/png",
+        headers={
+            "Content-Disposition": f'inline; filename="geo_cover_{pkey}_{width}x{height}.png"',
+            "Cache-Control": "public, max-age=300",
+        },
+    )
+
+
 @app.get("/api/publish/tasks")
 def list_publication_tasks(status: str = "", platform: str = "", article_id: str = "",
                            db: Session = Depends(get_db)):
@@ -1008,11 +1041,11 @@ def get_publication_task(pub_id: int, db: Session = Depends(get_db)):
 
 @app.post("/api/publish/tasks/{pub_id}/claim")
 def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session = Depends(get_db)):
-    """浏览器发布子Agent 领取任务：queued → processing。"""
+    """浏览器发布子Agent 领取任务：queued → processing；已存草稿（draft_saved）的任务补齐封面/图片后可再次领取续发。"""
     p = _get_publication_or_404(db, pub_id)
-    if p.status != "queued":
+    if p.status not in ("queued", "draft_saved"):
         st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
-        raise HTTPException(400, f"仅待发布（queued）任务可领取，当前任务 #{p.id} 状态：{st}")
+        raise HTTPException(400, f"仅待发布（queued）或已存草稿（draft_saved）任务可领取，当前任务 #{p.id} 状态：{st}")
     now = utcnow()
     p.status = "processing"
     p.worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
@@ -1031,9 +1064,9 @@ def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session 
 def report_publication_result(pub_id: int, body: schemas.PublishResult, db: Session = Depends(get_db)):
     """浏览器发布子Agent 回填结果：published / draft_saved / failed，由发布结果回填子Agent 校验并落库。"""
     p = _get_publication_or_404(db, pub_id)
-    if p.status not in ("queued", "processing"):
+    if p.status not in ("queued", "processing", "draft_saved"):
         st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
-        raise HTTPException(400, f"仅待发布/发布中的任务可回填结果，当前任务 #{p.id} 状态：{st}")
+        raise HTTPException(400, f"仅待发布/发布中/已存草稿的任务可回填结果，当前任务 #{p.id} 状态：{st}")
     status = (body.status or "").strip()
     if status not in ("published", "draft_saved", "failed"):
         raise HTTPException(400, "status 仅支持 published / draft_saved / failed")

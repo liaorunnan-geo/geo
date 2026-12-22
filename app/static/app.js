@@ -29,7 +29,7 @@
   const PUB_STATUS_BADGE = { queued: 'pending_review', processing: 'pending_review', published: 'approved', draft_saved: 'draft', failed: 'rejected', canceled: 'draft' };
   const PLAN_ACTION_LABEL = {
     open_browser_tab: '打开平台创作页', ensure_login: '确认登录态', choose_channel: '选择发布类型',
-    fill_title: '填写标题', fill_body: '填写正文', fill_tags: '填写标签/话题', attach_cover: '封面/配图建议',
+    fill_title: '填写标题', fill_body: '填写正文', fill_tags: '填写标签/话题', attach_cover: '封面/配图建议', upload_cover: '上传封面图（本地文件）',
     preview_check: '预览核对', submit_publish: '提交发布（需人工确认）', verify_result: '验证发布结果', report_result: '回填发布结果',
   };
 
@@ -1522,7 +1522,7 @@
       '<div class="review-brief">' +
         '<div class="review-title">' + esc(a.title) + '</div>' +
         '<div class="muted small">' + esc(a.platform_label) + ' · ' + esc(a.persona_label) + ' · ' + a.word_count + ' 字 · 人工审核已通过</div>' +
-        '<div class="art-ok-line" style="margin-top:6px">发布主 Agent 将：① 发布前检查 → ② 组装发布包 → ③ 浏览器发布子Agent 自动检索技能库选平台技能并生成操作计划；随后由本机 Chrome 的浏览器发布子Agent执行，公开发布前会再次向你确认。</div>' +
+        '<div class="art-ok-line" style="margin-top:6px">发布主 Agent 将：① 发布前检查 → ② 组装发布包 → ③ 封面制作子Agent 生成参数快照封面 → ④ 浏览器发布子Agent 选平台技能并生成操作计划；随后由本机 Chrome 的浏览器发布子Agent 执行（含原生上传封面/配图），公开发布前会再次向你确认。</div>' +
       '</div>' +
       '<div class="form-grid" style="grid-template-columns:1fr;margin-top:12px">' +
         '<label>目标平台<select id="pub-platform">' + opts + '</select></label>' +
@@ -1701,13 +1701,13 @@
       '</div>';
     }).join('') : '<div class="empty-card">暂无「审核通过」的文章。请先到 <a href="#/content">内容生产</a> 完成人工审核并通过，文章才可进入发布中心。</div>';
 
-    const pipeline = ['① 发布前检查', '② 发布包组装', '③ 浏览器发布子Agent（选平台技能）', '④ 人工确认发布', '⑤ 结果回填'];
+    const pipeline = ['① 发布前检查', '② 发布包组装', '③ 封面制作', '④ 浏览器发布子Agent（选平台技能）', '⑤ 人工确认发布', '⑥ 结果回填'];
     const pipelineHtml = pipeline.map((s, i) => (i ? '<span class="arr">→</span>' : '') + '<span class="pipe-node' + (i === 3 ? ' pipe-human' : '') + '">' + s + '</span>').join('');
 
     $('#app').innerHTML =
       '<header class="page-head">' +
         '<div><h1>发布中心 · 浏览器发布子Agent</h1>' +
-        '<p class="muted">仅「人工审核通过」的文章可发布：发布主 Agent 编排（发布前检查 → 发布包组装 → 浏览器发布子Agent 自动选平台技能与操作计划）→ 本机 Chrome 浏览器子Agent 执行 → 人工确认公开发布 → 结果回填</p></div>' +
+        '<p class="muted">仅「人工审核通过」的文章可发布：发布主 Agent 编排（发布前检查 → 发布包组装 → 封面制作子Agent 生成参数快照封面 → 浏览器发布子Agent 自动选平台技能与操作计划）→ 本机 Chrome 浏览器子Agent 执行（原生上传封面/配图，草稿可续发）→ 人工确认公开发布 → 结果回填</p></div>' +
       '</header>' +
       '<section class="stats-grid">' +
         '<div class="stat"><div class="stat-num">' + (summary.total || 0) + '</div><div class="stat-label">发布任务总数</div></div>' +
@@ -1720,7 +1720,7 @@
       '<section class="card studio">' +
         '<div class="cat-head"><h3>发布工作流（发布主 Agent 编排）</h3><span class="muted small">浏览器控制统一走 WorkBuddy 浏览器技能（Chrome 复用本机登录态）；对外发布前必须人工确认</span></div>' +
         '<div class="orch-pipeline">' + pipelineHtml + '</div>' +
-        '<div class="muted small">技能库共 34 个技能（生成 23 + 发布 11）：浏览器发布子Agent 候选 7 个平台技能 + 存草稿兜底；平台入口：' +
+        '<div class="muted small">技能库共 36 个技能（生成 23 + 发布 13）：发布子Agent 新增「封面制作子Agent」与「浏览器本地文件上传（系统文件对话框）」技能；平台入口：' +
           enabledPlatforms.map((p) => '<span class="tag-soft">' + esc(p.name) + '</span>').join(' ') + '</div>' +
         (disabledKeys.length ? '<div class="pub-disabled-note">渠道规则（已停用发布）：' + disabledKeys.map((k) => {
           const p = platforms.find((x) => x.key === k);

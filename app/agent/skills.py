@@ -233,6 +233,18 @@ PUBLISH_SKILLS = [
         "keywords": ["公众号", "wechat", "微信", "mp.weixin.qq.com", "图文消息"],
     },
     {
+        "id": "publish_cover_compose", "name": "参数快照封面图制作", "version": "1.0",
+        "stage": "publish_cover", "agent": "cover_designer",
+        "description": "按平台封面规格（必填/可选、比例、尺寸）用商品知识库参数生成「参数快照」封面图 PNG（品牌型号带 + 售价大字 + 6 张参数卡 + 来源脚注），经 /api/content/articles/{id}/cover 提供下载",
+        "keywords": ["封面图", "封面", "参数快照", "生成封面", "制作封面", "cover", "比例", "尺寸", "4:3"],
+    },
+    {
+        "id": "publish_browser_local_upload", "name": "浏览器本地文件上传（系统文件对话框）", "version": "1.0",
+        "stage": "publish_browser", "agent": "browser_publisher",
+        "description": "点击「本地上传/添加封面图/添加图片」后，用原生系统点击唤起 Windows 文件对话框，再用 tools/browser_upload_helper.py 填入本地图片路径并确认（解决浏览器工具合成点击无法唤起文件选择框的问题）",
+        "keywords": ["本地上传", "本地文件", "文件选择框", "文件对话框", "上传封面", "上传图片", "添加图片", "原生点击", "choose-file", "browser_upload_helper"],
+    },
+    {
         "id": "publish_browser_draft_fallback", "name": "浏览器存草稿兜底", "version": "1.0",
         "stage": "publish_browser", "agent": "browser_publisher",
         "description": "无法直接发布（如平台需审核/暂无权限/用户未确认公开发布）时，把文章保存为平台草稿并回报 draft_saved",
@@ -312,12 +324,17 @@ PUBLISH_AGENTS = [
         "candidates": ["publish_package_build"],
     },
     {
+        "id": "cover_designer", "name": "封面制作子Agent", "stage": "publish_cover",
+        "role": "按平台封面规格用知识库参数生成参数快照封面图 PNG（/api/content/articles/{id}/cover），供浏览器发布子Agent 上传",
+        "candidates": ["publish_cover_compose"],
+    },
+    {
         "id": "browser_publisher", "name": "浏览器发布子Agent", "stage": "publish_browser",
         "role": "用 WorkBuddy 浏览器技能控制本机 Chrome，按所选平台技能在目标平台填入发布包并发布/存草稿，回填结果",
         "candidates": [
             "publish_browser_xiaohongshu", "publish_browser_zhihu", "publish_browser_toutiao",
             "publish_browser_douyin", "publish_browser_smzdm", "publish_browser_bilibili",
-            "publish_browser_wechat", "publish_browser_draft_fallback",
+            "publish_browser_wechat", "publish_browser_local_upload", "publish_browser_draft_fallback",
         ],
     },
     {
