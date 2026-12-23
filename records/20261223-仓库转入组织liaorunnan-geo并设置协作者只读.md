@@ -30,7 +30,7 @@
   - `1632349530-star`：邀请 ID `353373571`，**Role: read（pull）**
   - `wenruixin`：邀请 ID `353374132`，**Role: read（pull）**
 - 接受链接（两名被邀请人共用，需各自账号登录）：**https://github.com/liaorunnan-geo/geo/invitations**
-- Actions Secrets 3 个保留；CI/CD 与生产部署继续有效（见提交后的 CI 运行与 `/api/info` 验证）。
+- Actions Secrets 3 个保留；迁移后提交 `bd0495a` 推送组织仓库成功 → Actions run #35「部署到腾讯云服务器」**completed successfully（37s）**；生产 `GET http://119.29.166.205:16688/api/info` 返回 `repo=https://github.com/liaorunnan-geo/geo`、`/health` 正常（v0.6.0）；旧地址 SSH `git ls-remote git@github.com:liaorunnan/geo.git` 仍可解析到同一 `main`（重定向有效）。
 - 统一机密仓库 `medical-secrets` 未新增任何权限/成员。
 
 ## 问题记录
