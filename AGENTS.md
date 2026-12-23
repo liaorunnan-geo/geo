@@ -32,7 +32,7 @@
 
 ### 6. 保持与 GitHub 同步
 - 完成记录更新后，执行 `git commit` + `git push`
-- 远程仓库：`git@github.com:liaorunnan/geo.git`（私有）
+- 远程仓库：`git@github.com:liaorunnan-geo/geo.git`（私有，2026-12-23 由个人账户 `liaorunnan/geo` 转入组织 `liaorunnan-geo`，旧地址自动重定向）
 - 提交信息用**中文**、具体说明改了什么，禁止 `update`、`fix` 这类无信息量的提交说明
 
 ### 7. 内容真实性红线

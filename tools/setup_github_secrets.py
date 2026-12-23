@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把 CI/CD 部署所需的 Secrets 写入 GitHub 仓库 liaorunnan/geo。
+"""把 CI/CD 部署所需的 Secrets 写入 GitHub 仓库 liaorunnan-geo/geo（原 liaorunnan/geo，2026-12-23 转入组织）。
 
 - Token 来自本机 git credential（GitHub 凭据管理器），不打印、不落盘。
 - 私钥读取统一机密仓库 geo/deploy_key（默认 <业务仓库上一级>/medical-secrets/geo/，可用 GEO_SECRETS_DIR 覆盖），只传输，不打印。
@@ -15,7 +15,7 @@ import urllib.request
 from nacl import encoding, public
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-REPO = "liaorunnan/geo"
+REPO = "liaorunnan-geo/geo"
 API = f"https://api.github.com/repos/{REPO}"
 
 

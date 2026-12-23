@@ -98,7 +98,7 @@ def health():
 def info():
     return {
         "project": "GEO（生成式引擎优化）实践项目 · 模块一 商品信息采集与商品知识库",
-        "repo": "https://github.com/liaorunnan/geo",
+        "repo": "https://github.com/liaorunnan-geo/geo",
         "version": APP_VERSION,
         "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
                       "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",

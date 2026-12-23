@@ -156,8 +156,8 @@
 ### G-026 GitHub 个人账户的私有仓库无法给协作者「只读（pull）」权限；邀请只能给 write `[亲历 2026-12-23]`
 - **现象**：`liaorunnan/geo` 为个人账户私有仓库，设置页 Add people 弹窗无角色选项；文档明确「专用存储库中，所有者只能为协作者授予写入访问权限，协作者不能对个人帐户拥有的存储库具有只读权限」；用 `git credential fill` 获取 API Token 时 GCM 进入交互式验证导致非交互流程挂起
 - **原因**：GitHub 权限模型：个人账户私有仓库的协作者固定为读写（Push）；细粒度只读角色需组织仓库（GitHub Team/Enterprise 或组织 + 只读 outside collaborator）
-- **解决**：无法在个人私有仓库上实现「只能拉取」；如需只读可：① 把仓库转入组织后按 Read 角色邀请；② 用**只读 Deploy Key**（对方提供 SSH 公钥，容器/仓库 Settings→Deploy keys 不勾 Allow write access）实现仅 clone/pull（无网页协作）；③ 保持私下分享代码包。操作中已撤销两位用户的待接受邀请（0 collaborators / 0 invitations），未留写权限
-- **预防**：给出「只读协作者」需求前先确认仓库归属（个人 vs 组织）和套餐；个人私有仓库不要用 Add people 来满足只读，改用组织或只读 Deploy Key
+- **解决**：无法在个人私有仓库上实现「只能拉取」；最终于 2026-12-23 14:12 新建 GitHub 免费组织 `liaorunnan-geo` 并把仓库转入，在组织仓库 Settings → Collaborators and teams → Add people 选角色 **Read**（API 值 `pull`）邀请两人——组织仓库支持只读外部协作者且免费组织不收费。备选：只读 Deploy Key（不勾 Allow write access，仅 clone/pull）、公开仓库
+- **预防**：给出「只读协作者」需求前先确认仓库归属（个人 vs 组织）和套餐；个人私有仓库不要用 Add people 来满足只读，直接把仓库转入免费组织后用 Read 角色邀请；转入后需更新 git remote 与文档里的仓库路径，并核对 Actions Secrets 是否保留
 
 ---
 *持续更新。每次踩坑当场记录。*
