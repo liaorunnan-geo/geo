@@ -147,5 +147,17 @@
 - **解决**：重写后 `git remote add origin …`、`git fetch` + `set-upstream`，推送用 `git push --force-with-lease=refs/heads/main:<旧远端SHA> origin main`（本次旧值 `bdcc979…` → 新 `bd54a6d…`）；共享仓库只 `git add geo/ README.md` 精确路径、绝不 `git add -A`/`git checkout -- .`，README 用锚点插入并核对 diff
 - **预防**：清理历史前先 `git clone --mirror` 做仓库外备份（成功后连同替换表达式文件一起删除，避免另存机密）；推送前记录 `git ls-remote origin` 旧 SHA；清理后从远端全新镜像克隆复扫 0 命中；文档中不要把凭据写成 `KEY=value` / URI 口令形式，占位词也会干扰扫描
 
+### G-025 什么值得买「发布新文章」会在新标签页打开编辑器，扩展会话需 user_open_tabs + tabs_claim `[亲历 2026-12-23]`
+- **现象**：在 Chrome 已登录的 `post.smzdm.com/tougao/` 点「发布新文章」后，当前受控 tab 的 URL 不变；`tabs_list` 也看不到新编辑器，但 `user_open_tabs` 出现一个新的「原创文章投稿」标签（随后 URL 变为 `https://post.smzdm.com/edit/<草稿id>`）
+- **原因**：链接为 `javascript:;` 触发 `window.open` 新标签页，新标签初始为未受控的用户标签
+- **解决**：点击后调用 `user_open_tabs` 找到新标签 → `tabs_claim` 接管 → 再读 DOM/操作编辑器；不要重复点按钮或在旧 tab 上等跳转
+- **预防**：第三方创作后台「写文章/发布」按钮可能开新窗口；浏览器子Agent 每次点击后先 `tabs_list`/`user_open_tabs` 确认页面实际落点，再继续
+
+### G-026 GitHub 个人账户的私有仓库无法给协作者「只读（pull）」权限；邀请只能给 write `[亲历 2026-12-23]`
+- **现象**：`liaorunnan/geo` 为个人账户私有仓库，设置页 Add people 弹窗无角色选项；文档明确「专用存储库中，所有者只能为协作者授予写入访问权限，协作者不能对个人帐户拥有的存储库具有只读权限」；用 `git credential fill` 获取 API Token 时 GCM 进入交互式验证导致非交互流程挂起
+- **原因**：GitHub 权限模型：个人账户私有仓库的协作者固定为读写（Push）；细粒度只读角色需组织仓库（GitHub Team/Enterprise 或组织 + 只读 outside collaborator）
+- **解决**：无法在个人私有仓库上实现「只能拉取」；如需只读可：① 把仓库转入组织后按 Read 角色邀请；② 用**只读 Deploy Key**（对方提供 SSH 公钥，容器/仓库 Settings→Deploy keys 不勾 Allow write access）实现仅 clone/pull（无网页协作）；③ 保持私下分享代码包。操作中已撤销两位用户的待接受邀请（0 collaborators / 0 invitations），未留写权限
+- **预防**：给出「只读协作者」需求前先确认仓库归属（个人 vs 组织）和套餐；个人私有仓库不要用 Add people 来满足只读，改用组织或只读 Deploy Key
+
 ---
 *持续更新。每次踩坑当场记录。*
