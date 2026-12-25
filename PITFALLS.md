@@ -159,5 +159,11 @@
 - **解决**：无法在个人私有仓库上实现「只能拉取」；最终于 2026-12-23 14:12 新建 GitHub 免费组织 `liaorunnan-geo` 并把仓库转入，在组织仓库 Settings → Collaborators and teams → Add people 选角色 **Read**（API 值 `pull`）邀请两人——组织仓库支持只读外部协作者且免费组织不收费。备选：只读 Deploy Key（不勾 Allow write access，仅 clone/pull）、公开仓库
 - **预防**：给出「只读协作者」需求前先确认仓库归属（个人 vs 组织）和套餐；个人私有仓库不要用 Add people 来满足只读，直接把仓库转入免费组织后用 Read 角色邀请；转入后需更新 git remote 与文档里的仓库路径，并核对 Actions Secrets 是否保留
 
+### G-027 Windows 锁屏会让浏览器扩展自动化超时；GitHub 仓库设置需 sudo mode 二次确认 `[亲历 2026-12-25]`
+- **现象**：电脑停在「Windows 默认锁屏界面」时，`tabs_new`/`tabs_claim`/`tab_screenshot` 超时，新建标签 `url=""`，`tab_goto` 返回空标题；解锁后调用立即恢复。打开 `github.com/liaorunnan-geo/geo/settings/access` 弹出 `Confirm access`（sudo mode：6 位验证码 / passkey / 密码），验证码短时效
+- **原因**：锁屏/最小化时 Chrome 扩展与页面会话被系统节流或挂起，CDP 操作超时；GitHub 对修改安全敏感设置（Collaborators、Secrets 等）强制 sudo 会话（有效期约数小时，过期需再次验证）
+- **解决**：先确认前台窗口是否为锁屏（`GetForegroundWindow`/`GetWindowTextW`），锁屏时不要反复重试浏览器工具，直接请用户解锁；解锁后重试即可恢复。GitHub sudo 需要本人在场完成（验证码/Passkey/密码），验证码有时效，拿到后立即填入并提交；解锁并恢复页面后直接显示目标页即说明 sudo 已生效
+- **预防**：涉及 GitHub 设置的自动化前先检查是否锁屏；安排此类操作尽量在用户可即时配合（解锁+验证码）的时段；不要因超时反复 `tabs_new` 留下多个空标签
+
 ---
 *持续更新。每次踩坑当场记录。*
