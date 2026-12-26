@@ -124,6 +124,11 @@ def _fit_font(text: str, max_w: float, start: int, minimum: int, bold: bool = Tr
 
 
 def _fmt_price(product):
+    """封面售价展示（v0.7 修复）：
+    - 「199-299 元」→「199-299」（绝不拼接成 199299）；
+    - 「面议 / 议价 / 咨询 / 暂无报价」→ 原样展示（绝不显示为 0 元）；
+    - 仅提取完整的数字 / 区间，不做跨数字拼接。
+    """
     price = getattr(product, "price", None)
     if price is None or str(price).strip() == "":
         for p in (getattr(product, "params", None) or []):
@@ -133,11 +138,26 @@ def _fmt_price(product):
     s = str(price or "").strip()
     if not s:
         return "—"
-    try:
-        f = float(re.sub(r"[^\d.]", "", s) or "0")
-        return str(int(f)) if float(f).is_integer() else f"{f:.2f}".rstrip("0").rstrip(".")
-    except Exception:
+    # 非数值报价：面议 / 议价 / 咨询 / 暂无报价 等 → 原文展示
+    if re.search(r"面议|议价|咨询|电议|待定|暂无|待公布|未知", s):
+        return "面议" if "面议" in s else s[:8]
+    # 范围：199-299 / 199~299 / 199—299 / 199至299
+    mr = re.search(r"(\d+(?:\.\d+)?)\s*(?:-|~|～|—|–|至|到)\s*(\d+(?:\.\d+)?)", s)
+    if mr:
+        def _n(x):
+            f = float(x)
+            return str(int(f)) if f.is_integer() else f"{f:.2f}".rstrip("0").rstrip(".")
+        return f"{_n(mr.group(1))}-{_n(mr.group(2))}"
+    # 单价：取第一段完整数字
+    m = re.search(r"\d+(?:\.\d+)?", s)
+    if not m:
         return s[:8]
+    f = float(m.group(0))
+    return str(int(f)) if f.is_integer() else f"{f:.2f}".rstrip("0").rstrip(".")
+
+
+def _price_is_numeric(txt: str) -> bool:
+    return bool(re.fullmatch(r"\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?", str(txt or "").strip()))
 
 
 _DIRTY_NAME_MARKS = ("官方报价", "官方旗舰", "官方正品", "京东", "淘宝", "天猫", "_", ",", "，", "|", "【")
@@ -226,14 +246,17 @@ def render_cover(product, article_title: str = "", platform_key: str = "smzdm",
 
     # ---- 售价区
     price_txt = _fmt_price(product)
+    price_numeric = _price_is_numeric(price_txt)
     y_base = band_h
     f_yen = _font(int(70 * k), bold=True)
-    f_price = _font(int(150 * k), bold=True)
-    if f_yen:
+    psize = int(150 * k) if len(price_txt) <= 4 else (int(120 * k) if len(price_txt) <= 6 else int(96 * k))
+    f_price = _font(psize, bold=True)
+    x_price = int(130 * sx) if price_numeric else int(70 * sx)
+    if f_yen and price_numeric:
         d.text((int(70 * sx), int(y_base + 30 * sy)), "¥", font=f_yen, fill="#dc2626")
     if f_price:
-        d.text((int(130 * sx), int(y_base + 12 * sy)), price_txt, font=f_price, fill="#dc2626")
-    px = int(130 * sx) + int(_text_w(f_price, price_txt)) + int(26 * sx) if f_price else int(200 * sx)
+        d.text((x_price, int(y_base + 12 * sy)), price_txt, font=f_price, fill="#dc2626")
+    px = x_price + int(_text_w(f_price, price_txt)) + int(26 * sx) if f_price else int(200 * sx)
     f_sub = _font(int(28 * k), bold=False)
     if f_sub:
         d.text((px, int(y_base + 96 * sy)), "官方售价", font=f_sub, fill="#475569")

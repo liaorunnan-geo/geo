@@ -24,8 +24,10 @@ PROMPT = """你是商品信息抽取助手，只依据用户提供的原文提�
       "key": "参数名",
       "value": "参数值（纯事实短语）",
       "unit": "单位（没有就空字符串）",
-      "source": "原文依据（简短摘录原文短语）",
-      "test_conditions": "原文标注的测试条件；原文没有就填 null"
+      "raw_unit": "原文中的原始单位写法（如 分贝 / 瓦 / dB），没有就空字符串",
+      "source": "数据来源（如 官网参数页 / 说明书原文）",
+      "evidence_quote": "原文证据摘录（必须是原文原句片段，不允许改写或推测）",
+      "test_conditions": "原文标注的测试条件；原文没有就填 null（同参数多测试条件请输出多条）"
     }
   ]
 }
@@ -39,8 +41,9 @@ PROMPT = """你是商品信息抽取助手，只依据用户提供的原文提�
    - 适用场景：卧室、客厅、宿舍、办公室
    - 证明材料：产品说明书、检测报告、实测数据、真实用户评价、商品链接
 2. 原文没有明确写出的参数，一律不要输出。
-3. source 必须是原文中的依据（摘录原文），不允许写“推断”“推测”。
-4. test_conditions 只在原文明确写出测试条件时填写（例如“距风扇1米处测量”），否则填 null，禁止自行假设。
+3. source / evidence_quote 必须是原文中的依据（摘录原文），不允许写“推断”“推测”。
+4. test_conditions 只在原文明确写出测试条件时填写（例如“距风扇1米处测量”“低档”“高档”），否则填 null，禁止自行假设；同一参数有多个测试条件时（低档噪声26dB、高档噪声55dB）必须输出多条，不能只留一条。
+4.1 区分商品售价 / 电费 / 优惠金额（电费、优惠、原价不得填进售价）；区分风速总档位与测试档位（“1档噪声26.6dB，共12档”总档位=12档）；否定语义必须如实输出（“不支持遥控”→ 遥控=不支持）。
 5. product 各字段无法从原文确定时填空字符串。"""
 
 
@@ -79,8 +82,12 @@ def _parse_json(content: str) -> dict:
                 "key": str(p.get("key")),
                 "value": "" if p.get("value") is None else str(p.get("value")),
                 "unit": str(p.get("unit") or ""),
+                "raw_unit": str(p.get("raw_unit") or ""),
                 "source": str(p.get("source") or ""),
+                "source_url": str(p.get("source_url") or ""),
+                "evidence_quote": str(p.get("evidence_quote") or ""),
                 "test_conditions": "" if p.get("test_conditions") in (None, "null") else str(p.get("test_conditions")),
+                "extract_method": "llm",
             })
     product = data.get("product") if isinstance(data.get("product"), dict) else {}
     return {"product": product, "params": params}

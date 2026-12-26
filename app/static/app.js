@@ -25,6 +25,19 @@
   /* 模块六：发布中心 */
   const PUB_FILTER = { status: '' };
   let PUBLISH_DISABLED = {};
+  /* 模块七：效果监测 */
+  const EFFECT_FILTER = { productId: '', engine: '', questionId: '', channel: '', dateFrom: '', dateTo: '', publicationId: '' };
+  let EFFECT_DATA = null;
+  const EFFECT_METRICS = [
+    ['brand_mention_rate', '品牌提及率'],
+    ['model_mention_rate', '商品型号提及率'],
+    ['positive_rate', '正向推荐率'],
+    ['negative_rate', '负面提及率'],
+    ['first_rate', '首位推荐率'],
+    ['official_citation_rate', '官方内容引用率'],
+    ['content_citation_rate', '我方内容引用率'],
+    ['param_accuracy', '商品参数准确率'],
+  ];
   const PUB_STATUS_LABEL = { queued: '待发布', processing: '发布中', published: '已发布', draft_saved: '已存草稿', failed: '发布失败', canceled: '已取消' };
   const PUB_STATUS_BADGE = { queued: 'pending_review', processing: 'pending_review', published: 'approved', draft_saved: 'draft', failed: 'rejected', canceled: 'draft' };
   const PLAN_ACTION_LABEL = {
@@ -98,6 +111,7 @@
     else if (h.indexOf('ai-analysis') === 0) ctx = { name: 'ai-analysis' };
     else if (h.indexOf('content') === 0) ctx = { name: 'content' };
     else if (h.indexOf('publish') === 0) ctx = { name: 'publish' };
+    else if (h.indexOf('effect') === 0) ctx = { name: 'effect' };
     $$('.nav-item').forEach((a) =>
       a.classList.toggle('active', a.dataset.nav === (ctx.name === 'product' ? 'products' : ctx.name)));
     try {
@@ -107,6 +121,7 @@
       else if (ctx.name === 'ai-analysis') await viewAiAnalysis();
       else if (ctx.name === 'content') await viewContent();
       else if (ctx.name === 'publish') await viewPublish();
+      else if (ctx.name === 'effect') await viewEffect();
       else await viewProducts();
     } catch (e) {
       $('#app').innerHTML = '<div class="empty-card">加载失败：' + esc(e.message) + '</div>';
@@ -295,13 +310,19 @@
 
   /* ---------------- 详情页 ---------------- */
   function paramRow(prm) {
-    return '<tr data-pid="' + prm.id + '">' +
-      '<td class="p-key">' + esc(prm.key) + '</td>' +
-      '<td class="p-val">' + esc(prm.value) + (prm.unit ? ' <span class="unit">' + esc(prm.unit) + '</span>' : '') + '</td>' +
+    const st = prm.verify_status || (prm.verified ? 'verified' : 'pending');
+    const stBadge = prm.conflict_flag || st === 'conflict'
+      ? '<span class="badge rejected" title="同条件出现不同数值，待人工核验">冲突</span> '
+      : (prm.verified ? '<span class="badge verified">已核验</span> ' : '<span class="badge pending_review">待核验</span> ');
+    const rawU = (prm.raw_unit && prm.raw_unit !== prm.unit) ? '<span class="muted small">（原文单位 ' + esc(prm.raw_unit) + '）</span>' : '';
+    return '<tr data-pid="' + prm.id + '"' + (prm.conflict_flag ? ' class="row-conflict"' : '') + '>' +
+      '<td class="p-key">' + esc(prm.key) + '<div class="muted small">v' + (prm.version || 1) + '</div></td>' +
+      '<td class="p-val">' + esc(prm.value) + (prm.unit ? ' <span class="unit">' + esc(prm.unit) + '</span>' : '') + rawU +
+        (prm.evidence_quote ? '<div class="muted small" title="原文证据">证据：' + esc((prm.evidence_quote || '').slice(0, 60)) + '</div>' : '') + '</td>' +
       '<td class="p-src">' + (prm.source ? esc(prm.source) : '<span class="muted">—</span>') +
         (prm.source_url ? '<div><a class="small" href="' + esc(prm.source_url) + '" target="_blank" rel="noopener">来源链接</a></div>' : '') + '</td>' +
       '<td class="p-cond">' + (prm.test_conditions ? esc(prm.test_conditions) : '<span class="muted">未标注</span>') + '</td>' +
-      '<td><input type="checkbox" class="chk-verify" ' + (prm.verified ? 'checked' : '') + ' title="人工核对确认"></td>' +
+      '<td>' + stBadge + '<input type="checkbox" class="chk-verify" ' + (prm.verified ? 'checked' : '') + ' title="人工核对确认"></td>' +
       '<td class="p-actions"><button class="btn btn-sm btn-edit">编辑</button> <button class="btn btn-sm btn-del">删除</button></td>' +
     '</tr>';
   }
@@ -309,7 +330,8 @@
   function editRowHtml(prm) {
     return '<td><input class="e-key" value="' + esc(prm.key) + '"></td>' +
       '<td><div class="e-row"><input class="e-val" value="' + esc(prm.value) + '"><input class="e-unit" value="' + esc(prm.unit) + '" placeholder="单位"></div></td>' +
-      '<td><input class="e-src" value="' + esc(prm.source) + '"></td>' +
+      '<td><input class="e-src" value="' + esc(prm.source) + '" placeholder="数据来源">' +
+        '<input class="e-ev" value="' + esc(prm.evidence_quote || '') + '" placeholder="原文证据" style="margin-top:4px;width:100%"></td>' +
       '<td><input class="e-cond" value="' + esc(prm.test_conditions) + '" placeholder="未标注留空"></td>' +
       '<td>—</td>' +
       '<td class="p-actions"><button class="btn btn-sm btn-primary btn-save-edit">保存</button> <button class="btn btn-sm btn-cancel-edit">取消</button></td>';
@@ -431,6 +453,7 @@
           '<input class="ap-unit" placeholder="单位">' +
           '<input class="ap-src" placeholder="数据来源（原文/出处）">' +
           '<input class="ap-cond" placeholder="测试条件（未标注留空）">' +
+          '<input class="ap-ev" placeholder="原文证据（来源为空时必填）">' +
           '<button class="btn btn-sm btn-primary btn-add-param">添加</button>' +
         '</div>' +
       '</section>';
@@ -532,6 +555,7 @@
             value: $('.e-val', tr).value.trim(),
             unit: $('.e-unit', tr).value.trim(),
             source: $('.e-src', tr).value.trim(),
+            evidence_quote: $('.e-ev', tr).value.trim(),
             test_conditions: $('.e-cond', tr).value.trim(),
           };
           if (!body.key) return toast('参数名不能为空', 'warn');
@@ -561,6 +585,7 @@
           value: $('.ap-val', box).value.trim(),
           unit: $('.ap-unit', box).value.trim(),
           source: $('.ap-src', box).value.trim(),
+          evidence_quote: $('.ap-ev', box).value.trim(),
           test_conditions: $('.ap-cond', box).value.trim(),
         };
         if (!body.key || !body.value) return toast('参数名和参数值必填', 'warn');
@@ -737,9 +762,27 @@
         (r.search_enabled ? '<span class="tag-soft">联网搜索</span>' : '') +
         '<span class="ai-q">' + esc(r.question) + '</span>' +
         '<span class="muted small">#' + r.id + ' · ' + fmtTime(r.created_at) + '</span>' +
-        (r.our_mentioned ? '<span class="badge verified">提到我方</span>' : '<span class="badge draft">未提我方</span>') +
+        (r.our_mentioned ? '<span class="badge verified">提到目标型号</span>' : '<span class="badge draft">未提目标型号</span>') +
+        '<span class="tag-soft">' + (r.phase === 'post' ? '发布后复测' : '基线') + '</span>' +
+        (r.question_id ? '<span class="tag-soft">问题 #' + r.question_id + '</span>' : '') +
         '<button class="btn btn-sm btn-del-ai" data-id="' + r.id + '">删除</button>' +
       '</div>' +
+      (function () {
+        const m = r.metrics || {};
+        if (!m || m.brand_mentioned === undefined) return '';
+        const yn = (v) => v ? '<span class="badge verified">是</span>' : '<span class="badge draft">否</span>';
+        return '<div class="ai-metric-row small">' +
+          '<span class="metric-chip">品牌提及 ' + yn(m.brand_mentioned) + '</span>' +
+          '<span class="metric-chip">型号提及 ' + yn(m.model_mentioned) + '</span>' +
+          '<span class="metric-chip">正向推荐 ' + yn(m.positive_recommendation) + '</span>' +
+          '<span class="metric-chip">负面提及 ' + yn(m.negative_mentioned) + '</span>' +
+          '<span class="metric-chip">首位推荐 ' + yn(m.first_recommendation) + '</span>' +
+          '<span class="metric-chip">官方引用 ' + yn(m.official_cited) + '</span>' +
+          '<span class="metric-chip">我方内容被引 ' + yn(m.content_cited) + '</span>' +
+          '<span class="metric-chip">参数准确率 ' + (m.param_accuracy === null || m.param_accuracy === undefined ? '—' : (Math.round(m.param_accuracy * 1000) / 10 + '%')) +
+            '（' + esc(String(m.param_claims_correct || 0)) + '/' + esc(String(m.param_claims_total || 0)) + '）</span>' +
+        '</div>';
+      })() +
       (recs.length ? '<div class="ai-block"><div class="ai-block-title">AI 推荐的产品（' + recs.length + '）</div>' +
         '<div class="tbl-wrap"><table class="tbl ai-rec-tbl"><thead><tr><th style="width:26px">#</th><th>品牌</th><th>型号/系列</th><th>价格/价位</th><th>关键参数与卖点</th><th>推荐理由</th></tr></thead><tbody>' +
         recs.map((x) => '<tr><td>' + esc(x.rank) + '</td><td><b>' + esc(x.brand) + '</b></td><td>' + esc(x.model) + '</td><td>' + esc(x.price_hint) + '</td><td>' + esc(x.key_params) + '</td><td>' + esc(x.reason) + '</td></tr>').join('') +
@@ -772,11 +815,22 @@
         '<button class="btn btn-primary" id="btn-add-ai-run">+ 录入 AI 回答分析</button>' +
       '</header>' +
       '<section class="stats-grid">' +
-        '<div class="stat"><div class="stat-num">' + sum.runs_total + '</div><div class="stat-label">分析记录</div></div>' +
+        '<div class="stat"><div class="stat-num">' + sum.runs_total + '</div><div class="stat-label">分析记录 / 有效样本</div></div>' +
         '<div class="stat"><div class="stat-num">' + engCount + '/' + engines.length + '</div><div class="stat-label">覆盖引擎</div></div>' +
-        '<div class="stat"><div class="stat-num">' + sum.our_mentioned + '</div><div class="stat-label">提到我方次数</div></div>' +
+        '<div class="stat"><div class="stat-num">' + sum.our_mentioned + '</div><div class="stat-label">提到目标型号次数</div></div>' +
         '<div class="stat"><div class="stat-num">' + (sum.brands_top || []).length + '</div><div class="stat-label">被推荐品牌数</div></div>' +
       '</section>' +
+      (function () {
+        const rates = sum.rates || {};
+        const pct = (v) => (v === null || v === undefined) ? '—' : (Math.round(v * 1000) / 10) + '%';
+        const defs = sum.metric_definitions || [];
+        const cards = defs.filter((d) => rates[d.key] !== undefined).map((d) =>
+          '<div class="stat"><div class="stat-num">' + pct(rates[d.key]) + '</div><div class="stat-label" title="' + esc(d.formula) + '">' + esc(d.label) + '</div>' +
+          '<div class="muted small">' + esc(d.formula) + '</div></div>').join('');
+        return '<section class="card" style="margin-top:14px"><div class="cat-head"><h3>分项指标（v0.7）</h3>' +
+          '<span class="muted small">有效样本 n = ' + esc(String(sum.valid_sample || 0)) + ' · ' + esc(sum.valid_sample_note || '') + '</span></div>' +
+          '<div class="stats-grid effect-rates">' + cards + '</div></section>';
+      })() +
       '<div class="two-col-grid">' +
         '<section class="card"><div class="cat-head"><h3>品牌被推荐频次</h3></div>' + hBars(sum.brands_top || []) + '</section>' +
         '<section class="card"><div class="cat-head"><h3>被引用的站点</h3></div>' + hBars(sum.sites_top || []) + '</section>' +
@@ -805,6 +859,11 @@
         '<div class="row">' +
           '<label style="flex:1">AI 引擎<select id="ai-engine">' + engines.map((e) => '<option>' + esc(e) + '</option>').join('') + '</select></label>' +
           '<label style="flex:2">关联我方商品（用于对比缺什么）<select id="ai-product">' + prodOpts + '</select></label>' +
+          '<label style="flex:1">测试阶段<select id="ai-phase">' +
+            '<option value="">自动判断（有发布记录→发布后复测）</option>' +
+            '<option value="baseline">基线（发布前）</option>' +
+            '<option value="post">发布后复测</option>' +
+          '</select></label>' +
         '</div>' +
         '<label>消费者问题<textarea id="ai-question" rows="2" placeholder="如：预算 200 元，想买一个放在卧室的电风扇，要求晚上睡觉安静、比较省电，有哪些具体型号推荐？"></textarea></label>' +
         '<label>AI 回答全文（联网搜索）<textarea id="ai-answer" rows="7" placeholder="把 AI 回答完整复制到这里（含推荐型号/理由/选购要点）"></textarea></label>' +
@@ -823,6 +882,7 @@
         answer: $('#ai-answer').value.trim(),
         citations: $('#ai-cites').value.trim(),
         product_id: $('#ai-product').value ? Number($('#ai-product').value) : null,
+        phase: $('#ai-phase') ? $('#ai-phase').value : '',
       };
       if (!body.question || !body.answer) return toast('问题与 AI 回答全文必填', 'warn');
       const btn = $('#ai-save');
@@ -898,7 +958,8 @@
   async function loadPlatformRecommend() {
     const box = $('#plat-options');
     if (!box) return;
-    let url = '/content/recommend?persona=' + encodeURIComponent(CONTENT_FORM.persona);
+    let url = '/content/recommend?persona=' + encodeURIComponent(CONTENT_FORM.persona) +
+      (CONTENT_FORM.productId ? '&product_id=' + encodeURIComponent(CONTENT_FORM.productId) : '');
     if (CONTENT_FORM.persona === 'custom') {
       const c = (($('#cf-custom') && $('#cf-custom').value) || '').trim();
       if (!c) {
@@ -1177,10 +1238,13 @@
           '<span class="chk-chip">问题覆盖 ' + covered.length + '/' + targets.length + '</span>' +
           '<span class="chk-chip">事实引用 ' + facts.filter((f) => f.verified).length + '/' + facts.length + '</span>' +
         '</div>' +
-        (warns.length
-          ? '<div class="art-warn" style="margin-top:8px"><div class="art-warn-title">⚠ 自动核对：编造风险提醒（请逐条确认 / 修改）</div><ul>' +
-            warns.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul></div>'
-          : '<div class="art-ok-line" style="margin-top:8px">✓ 自动事实核对：未发现编造参数 / 功能 / 虚构体验</div>') +
+        ((meta.errors && meta.errors.length)
+          ? '<div class="art-warn" style="margin-top:8px"><div class="art-warn-title">⛔ 结构化事实核验未通过（阻断审核通过/发布，请修改正文）</div><ul>' +
+            meta.errors.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul></div>'
+          : ((warns.length)
+            ? '<div class="art-warn" style="margin-top:8px"><div class="art-warn-title">⚠ 自动核对提醒（请逐条确认 / 修改）</div><ul>' +
+              warns.map((w) => '<li>' + esc(w) + '</li>').join('') + '</ul></div>'
+            : '<div class="art-ok-line" style="margin-top:8px">✓ 结构化事实核验通过（每条声明已绑定已核验知识库证据）</div>')) +
         (notes.length
           ? '<details class="rv-notes"><summary>换算 / 计算类提醒 ' + notes.length + ' 条（点击展开）</summary><ul>' +
             notes.map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul></details>'
@@ -1238,6 +1302,9 @@
         '<span class="persona-chip">' + esc(a.persona_label || a.persona) + '</span>' +
         '<span class="muted small">商品：<a href="#/products/' + a.product_id + '">' + esc(a.product_name || ('#' + a.product_id)) + '</a></span>' +
         reviewBadge(status) +
+        '<span class="tag-soft" title="文章版本号（改稿+1，旧审核与旧发布任务失效）">v' + esc(String(a.version || 1)) + '</span>' +
+        (a.approved_version ? '<span class="tag-soft">已审版本 v' + esc(String(a.approved_version)) + '</span>' : '') +
+        (a.fact_check && a.fact_check.passed === false ? '<span class="badge rejected">事实核验未通过</span>' : (a.fact_check && a.fact_check.passed ? '<span class="badge verified">事实核验通过</span>' : '')) +
         (meta.platform_auto ? '<span class="tag-soft">Agent 自动匹配平台</span>' : '') +
         (orch && orch.steps && orch.steps.length ? '<span class="tag-soft">' + orch.steps.length + ' 子Agent 编排</span>' : '') +
         '<span class="muted small art-id">#' + a.id + ' · ' + a.word_count + ' 字 · ' + fmtTime(a.created_at) + '</span>' +
@@ -1263,6 +1330,9 @@
         : '') +
       '<div class="art-foot small">' +
         '<span class="muted">覆盖问题 ' + covered.length + '/' + targets.length + '</span>' +
+        ((a.fact_check && a.fact_check.errors && a.fact_check.errors.length)
+          ? '<span class="art-warn-flag"> · ⛔ 无法核验事实 ' + a.fact_check.errors.length + ' 条（阻断正式发布）</span>'
+          : '') +
         (facts.length ? '<span class="muted"> · 事实引用 ' + verifiedN + '/' + facts.length + ' 条有知识库依据</span>' : '') +
         (warns.length
           ? '<span class="art-warn-flag"> · ⚠ 编造风险提醒 ' + warns.length + ' 条</span>'
@@ -1340,6 +1410,50 @@
         catch (e) { toast(e.message, 'err'); }
       });
     });
+  }
+
+  async function loadContentStrategy(pid) {
+    const box = $('#content-strategy-card');
+    if (!box) return;
+    if (!pid) { box.innerHTML = '<div class="cat-head"><h3>GEO 策略上下文</h3></div><div class="muted small">请选择商品</div>'; return; }
+    try {
+      const res = await Promise.all([
+        api('/products/' + pid + '/content-strategy'),
+        api('/products/' + pid + '/gap-tasks'),
+      ]);
+      const st = res[0], gaps = res[1];
+      const comps = st.competitors || [], reasons = st.competitor_reasons || [], cits = st.citations || [];
+      const miss = st.missing_info || [], topics = st.topics || [], tasks = gaps.tasks || [];
+      const ch = (st.channel_strategy || {});
+      box.innerHTML =
+        '<div class="cat-head"><h3>GEO 策略上下文 · AI 竞品 / 引用 / 公开信息缺口 / 资料补充任务</h3>' +
+        '<span class="muted small">来自 ' + esc(String(st.runs_used || 0)) + ' 条 AI 推荐分析 · 用于选题与渠道策略；缺口禁止编造</span></div>' +
+        '<div class="strategy-grid">' +
+          '<div class="ai-block"><div class="ai-block-title">AI 当前推荐竞品（' + comps.length + '）</div>' +
+            (comps.length ? '<ul class="ai-ul">' + comps.slice(0, 5).map((c) => '<li><b>' + esc(c.name) + '</b>（' + esc(String(c.count)) + ' 次）' + (c.reasons && c.reasons[0] ? '：' + esc(c.reasons[0]) : '') + '</li>').join('') + '</ul>' : '<div class="muted small">暂无（冷启动）</div>') +
+            (reasons.length ? '<div class="muted small">推荐原因：' + reasons.slice(0, 4).map(esc).join('；') + '</div>' : '') + '</div>' +
+          '<div class="ai-block"><div class="ai-block-title">AI 实际引用网站/文章（' + cits.length + '）</div>' +
+            (cits.length ? '<ul class="ai-ul">' + cits.slice(0, 5).map((c) => '<li>' + esc(c.site || '') + '：' + (c.url ? '<a href="' + esc(c.url) + '" target="_blank" rel="noopener">' + esc((c.title || c.url).slice(0, 36)) + '</a>' : esc((c.title || '').slice(0, 36))) + '（' + esc(String(c.count)) + ' 次）</li>').join('') + '</ul>' : '<div class="muted small">暂无引用数据</div>') + '</div>' +
+          '<div class="ai-block"><div class="ai-block-title">我方公开信息缺口（' + miss.length + '）</div>' +
+            (miss.length ? '<div class="muted small">' + miss.slice(0, 8).map((m) => '<span class="tag-chip">' + esc(m) + '</span>').join(' ') + '</div>' : '<div class="muted small">暂无缺口记录</div>') +
+            '<div class="muted small" style="margin-top:6px">渠道策略首选：' + esc((((ch.top || {}).name) || '-')) + '（' + (ch.signals_applied ? '已结合历史信号' : '冷启动按人群顺位') + '）</div></div>' +
+          '<div class="ai-block"><div class="ai-block-title">资料补充任务（' + tasks.length + '）</div>' +
+            (tasks.length ? '<ul class="ai-ul gap-list">' + tasks.slice(0, 8).map((t) =>
+              '<li><span class="tag ' + (t.status === 'resolved' ? 'verified' : '') + '">' + esc(t.status) + '</span> ' + esc(t.title) +
+              ' <button class="btn btn-sm btn-gap-toggle" data-gid="' + t.id + '" data-next="' + (t.status === 'resolved' ? 'open' : 'resolved') + '">' + (t.status === 'resolved' ? '重新打开' : '标记已补充') + '</button></li>').join('') + '</ul>'
+              : '<div class="muted small">暂无资料补充任务</div>') + '</div>' +
+        '</div>' +
+        (topics.length ? '<div class="muted small" style="margin-top:8px">建议选题：' + topics.slice(0, 4).map((t) => '<span class="tag-chip" title="' + esc(t.reason || '') + '">' + esc(t.topic.slice(0, 42)) + '</span>').join(' ') + '</div>' : '');
+      $$('.btn-gap-toggle', box).forEach((btn) => btn.addEventListener('click', async () => {
+        try {
+          await api('/gap-tasks/' + btn.dataset.gid, { method: 'PATCH', body: { status: btn.dataset.next } });
+          toast('资料补充任务已更新');
+          loadContentStrategy(pid);
+        } catch (e) { toast(e.message, 'err'); }
+      }));
+    } catch (e) {
+      box.innerHTML = '<div class="cat-head"><h3>GEO 策略上下文</h3></div><div class="muted small">加载失败：' + esc(e.message) + '</div>';
+    }
   }
 
   async function viewContent() {
@@ -1428,6 +1542,7 @@
         '</div>' +
         '<div id="content-live" class="job-live hidden"></div>' +
       '</section>' +
+      '<section class="card" id="content-strategy-card"><div class="cat-head"><h3>GEO 策略上下文 · AI 竞品 / 引用 / 公开信息缺口 / 资料补充任务</h3></div><div class="muted small">加载中…</div></section>' +
       '<section>' +
         '<div class="section-head"><h2>文章与审核队列</h2><span class="muted small">共 ' + articles.length + ' 篇' +
           (pendN ? ' · 待人工审核 ' + pendN + ' 篇' + (summary.pending_with_warnings ? '（其中 ' + summary.pending_with_warnings + ' 篇含编造风险提醒）' : '') : '') + '</span></div>' +
@@ -1445,13 +1560,17 @@
     updatePersonaDesc();
     loadPlatformRecommend();
     loadStudioQuestions();
+    loadContentStrategy(CONTENT_FORM.productId);
 
     $('#cf-product').addEventListener('change', (e) => {
       CONTENT_FORM.productId = e.target.value;
       CONTENT_FORM.questions = [];
       CONTENT_FORM.selected = {};
       CONTENT_FORM.customizedQuestions = false;
+      CONTENT_FORM.platform = '';
       loadStudioQuestions();
+      loadPlatformRecommend();
+      loadContentStrategy(CONTENT_FORM.productId);
     });
     $('#cf-persona').addEventListener('change', (e) => {
       CONTENT_FORM.persona = e.target.value;
@@ -1566,6 +1685,8 @@
         '<span class="plat-badge plat-' + esc(p.platform) + '">' + esc(p.platform_label) + '</span>' +
         pubBadge(p.status) +
         '<span class="skill-chip">浏览器技能：' + esc(p.skill_name || '-') + '</span>' +
+        '<span class="tag-soft" title="发布任务绑定的文章版本与商品快照哈希">绑定文章 v' + esc(String(p.article_version || 1)) +
+          ' · 快照 ' + esc((p.product_snapshot_hash || '').slice(0, 8)) + '</span>' +
         (p.account ? '<span class="tag-soft">账号/备注：' + esc(p.account) + '</span>' : '') +
         '<span class="muted small art-id">任务 #' + p.id + ' · 文章 #' + p.article_id + ' · ' + fmtTime(p.created_at) + '</span>' +
       '</div>' +
@@ -1744,6 +1865,194 @@
     }));
     $('#pub-filter-status').addEventListener('change', (e) => { PUB_FILTER.status = e.target.value; render(); });
     bindPublicationActions(tasks);
+  }
+
+  /* ---------------- 效果监测（模块七：GEO 效果监测与反馈优化） ---------------- */
+  function effPct(v) {
+    if (v === null || v === undefined) return '—';
+    return (Math.round(v * 1000) / 10).toFixed(1) + '%';
+  }
+  function effDeltaPp(d) {
+    if (d === null || d === undefined) return '—';
+    const v = Math.round(d * 1000) / 10;
+    return '<span class="' + (v > 0 ? 'delta-up' : (v < 0 ? 'delta-down' : 'muted')) + '">' + (v > 0 ? '+' : '') + v.toFixed(1) + 'pp</span>';
+  }
+
+  async function viewEffect() {
+    const prods = await api('/products');
+    if (!prods.length) {
+      $('#app').innerHTML = '<header class="page-head"><div><h1>效果监测 · GEO 闭环</h1>' +
+        '<p class="muted">商品信息采集 → 知识库核验 → 问题挖掘 → AI 基线 → 竞品/引用/缺口 → 策略 → 生成 → 事实核验 → 审核 → 发布 → 收录监测 → AI 复测 → 前后对比</p></div></header>' +
+        '<div class="empty-card">还没有商品。请先到「商品知识库」创建商品并完成采集/核验。</div>';
+      return;
+    }
+    if (!EFFECT_FILTER.productId || !prods.some((p) => String(p.id) === String(EFFECT_FILTER.productId))) {
+      EFFECT_FILTER.productId = String(prods[0].id);
+      EFFECT_FILTER.engine = ''; EFFECT_FILTER.questionId = ''; EFFECT_FILTER.channel = ''; EFFECT_FILTER.publicationId = '';
+    }
+    const qs = new URLSearchParams();
+    qs.set('product_id', EFFECT_FILTER.productId);
+    ['engine', 'questionId', 'channel', 'dateFrom', 'dateTo', 'publicationId'].forEach((k) => {
+      if (EFFECT_FILTER[k]) {
+        const map = { questionId: 'question_id', dateFrom: 'date_from', dateTo: 'date_to', publicationId: 'publication_id' };
+        qs.set(map[k] || k, EFFECT_FILTER[k]);
+      }
+    });
+    const data = await api('/effect/overview?' + qs.toString());
+    EFFECT_DATA = data;
+    const av = data.available || {};
+    const prodOpts = prods.map((p) => '<option value="' + p.id + '"' + (String(p.id) === String(EFFECT_FILTER.productId) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.name) + '</option>').join('');
+    const engOpts = '<option value="">全部 AI 平台</option>' + (av.engines || []).map((e) => '<option value="' + esc(e) + '"' + (EFFECT_FILTER.engine === e ? ' selected' : '') + '>' + esc(e) + '</option>').join('');
+    const qOpts = '<option value="">全部问题</option>' + (av.questions || []).map((q) => '<option value="' + q.id + '"' + (String(EFFECT_FILTER.questionId) === String(q.id) ? ' selected' : '') + '>#' + q.id + ' [' + esc(q.intent) + '] ' + esc(q.question.slice(0, 26)) + '</option>').join('');
+    const chOpts = '<option value="">全部渠道</option>' + (av.channels || []).map((c) => '<option value="' + esc(c.key) + '"' + (EFFECT_FILTER.channel === c.key ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
+    const pubOpts = '<option value="">按发布时间自动切分</option>' + (av.publications || []).map((p) => '<option value="' + p.id + '"' + (String(EFFECT_FILTER.publicationId) === String(p.id) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.platform_label || p.platform) + ' · ' + esc(p.status) + '</option>').join('');
+
+    const prep = data.baseline || {}, post = data.post || {}, comp = data.comparison || {};
+    const use = comp.available ? comp.post : post, baseUse = comp.available ? comp.baseline : prep;
+    const defs = data.metric_definitions || [];
+    const cards = defs.map((d) => {
+      const pv = (use.rates || {})[d.key], bv = (baseUse.rates || {})[d.key];
+      const dv = (comp.available && comp.delta) ? comp.delta[d.key] : null;
+      let extraN = '';
+      if (d.key === 'param_accuracy') extraN = '参数陈述 ' + esc(String((use.param_claims_total || 0))) + ' 条';
+      else extraN = 'n=' + esc(String(use.sample_size || 0));
+      return '<div class="stat effect-stat" title="' + esc(d.formula) + '">' +
+        '<div class="stat-label">' + esc(d.label) + '</div>' +
+        '<div class="stat-num">' + effPct(pv) + '</div>' +
+        '<div class="muted small">基线 ' + effPct(bv) + ' · ' + (comp.available ? effDeltaPp(dv) : '—') + '</div>' +
+        '<div class="muted small">' + extraN + '</div></div>';
+    }).join('');
+
+    const compRows = defs.map((d) => {
+      const b = comp.available ? comp.baseline : prep, p2 = comp.available ? comp.post : post;
+      const extra = (k) => k === 'param_accuracy'
+        ? ('参数陈述 ' + esc(String(p2.param_claims_total || 0)) + ' 条')
+        : ('n=' + esc(String(p2.sample_size || 0)));
+      return '<tr><td><b>' + esc(d.label) + '</b></td>' +
+        '<td class="small muted">' + esc(d.formula) + '<br>' + esc(d.n_field) + '</td>' +
+        '<td>' + effPct((b.rates || {})[d.key]) + '<div class="muted small">' + (d.key === 'param_accuracy' ? ('参数陈述 ' + esc(String(b.param_claims_total || 0)) + ' 条') : ('n=' + esc(String(b.sample_size || 0)))) + '</div></td>' +
+        '<td>' + effPct((p2.rates || {})[d.key]) + '<div class="muted small">' + extra(d.key) + '</div></td>' +
+        '<td>' + (comp.available ? effDeltaPp((comp.delta || {})[d.key]) : '—') + '</td></tr>';
+    }).join('');
+
+    const trendRows = (data.trend || []).map((t) => {
+      const m = t.metrics || {};
+      const yn = (v) => v ? '✓' : '—';
+      return '<tr><td class="small">' + fmtTime(t.created_at) + '</td>' +
+        '<td><span class="tag-soft">' + (t.phase === 'post' ? '发布后' : '基线') + '</span></td>' +
+        '<td>' + esc(t.engine) + '</td>' +
+        '<td class="small">' + esc(t.question) + '</td>' +
+        '<td>' + yn(m.brand_mentioned) + '</td><td>' + yn(m.model_mentioned) + '</td>' +
+        '<td>' + yn(m.positive_recommendation) + '</td><td>' + yn(m.negative_mentioned) + '</td>' +
+        '<td>' + yn(m.first_recommendation) + '</td><td>' + yn(m.official_cited) + '</td>' +
+        '<td>' + yn(m.content_cited) + '</td>' +
+        '<td>' + (t.param_accuracy === null || t.param_accuracy === undefined ? '—' : (Math.round(t.param_accuracy * 1000) / 10) + '%') +
+          ' <span class="muted small">' + esc(String(m.param_claims_correct || 0)) + '/' + esc(String(m.param_claims_total || 0)) + '</span></td></tr>';
+    }).join('');
+
+    $('#app').innerHTML =
+      '<header class="page-head">' +
+        '<div><h1>效果监测 · GEO 闭环反馈</h1>' +
+        '<p class="muted">使用相同问题集做发布前后对比：基线 → 发布 → 收录监测 → AI 复测 → 对比 → 下一轮优化；每个指标都标注计算公式与有效样本量</p></div>' +
+        '<button class="btn" id="btn-eff-refresh">刷新</button>' +
+      '</header>' +
+      '<section class="card">' +
+        '<div class="effect-filters">' +
+          '<label>商品<select id="eff-product">' + prodOpts + '</select></label>' +
+          '<label>AI 平台<select id="eff-engine">' + engOpts + '</select></label>' +
+          '<label>消费者问题<select id="eff-question">' + qOpts + '</select></label>' +
+          '<label>渠道<select id="eff-channel">' + chOpts + '</select></label>' +
+          '<label>发布任务<select id="eff-pub">' + pubOpts + '</select></label>' +
+          '<label>发布时间从<input type="date" id="eff-from" value="' + esc(EFFECT_FILTER.dateFrom) + '"></label>' +
+          '<label>至<input type="date" id="eff-to" value="' + esc(EFFECT_FILTER.dateTo) + '"></label>' +
+          '<button class="btn btn-primary" id="eff-query">查询</button>' +
+          '<button class="btn" id="eff-reset">重置</button>' +
+        '</div>' +
+        '<div class="muted small">当前切分时点（发布时刻）：' + esc(data.cutoff ? fmtTime(data.cutoff) : '—') +
+          ' · 基线样本 ' + esc(String(prep.sample_size || 0)) + ' 条 / 发布后样本 ' + esc(String(post.sample_size || 0)) + ' 条' +
+          (comp.available ? ' · 同问题集交集 ' + esc(String(comp.matched_question_count)) + ' 个（基线 ' + esc(String((comp.baseline || {}).sample_size || 0)) + ' / 发布后 ' + esc(String((comp.post || {}).sample_size || 0)) + '）' : '') +
+        '</div>' +
+      '</section>' +
+      '<section class="stats-grid effect-rates">' + cards + '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>发布前后对比（' + (comp.available ? '同一问题集交集 · ' + esc(String(comp.matched_question_count)) + ' 个问题' : '尚未形成同问题集配对，以下为当前筛选下全部样本') + '）</h3>' +
+          '<span class="muted small">' + esc(comp.available ? (comp.note || '') : (comp.reason || '')) + '</span></div>' +
+        '<div class="tbl-wrap"><table class="tbl effect-tbl"><thead><tr>' +
+          '<th style="width:130px">指标</th><th>计算公式 / 有效样本说明</th><th>发布前（基线）</th><th>发布后</th><th>变化</th>' +
+        '</tr></thead><tbody>' + compRows + '</tbody></table></div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>收录监测 · 渠道内容收录情况</h3><span class="muted small">用于平台推荐信号（收录/未收录）与闭环反馈</span></div>' +
+        '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>检查时间</th><th>渠道</th><th>链接</th><th>收录状态</th><th>监测引擎</th><th>备注</th></tr></thead><tbody id="eff-monitor-body"><tr><td colspan="6" class="muted small">加载中…</td></tr></tbody></table></div>' +
+        '<div class="ev-add" style="margin-top:8px">' +
+          '<select id="eff-mon-channel"><option value="zhihu">知乎</option><option value="smzdm">什么值得买</option><option value="toutiao">今日头条</option><option value="douyin">抖音</option><option value="bilibili">B站</option><option value="wechat">微信公众号</option></select>' +
+          '<input id="eff-mon-url" placeholder="已发布内容链接（可选）">' +
+          '<select id="eff-mon-status"><option value="indexed">已收录</option><option value="not_indexed">未收录</option><option value="pending">待确认</option><option value="unknown">未知</option></select>' +
+          '<input id="eff-mon-engine" placeholder="监测引擎（如 百度）">' +
+          '<input id="eff-mon-note" placeholder="备注">' +
+          '<button class="btn btn-sm btn-primary" id="btn-mon-add">添加收录记录</button>' +
+        '</div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>AI 复测趋势（发布前基线 → 发布后复测）</h3><span class="muted small">共 ' + (data.trend || []).length + ' 条分析记录</span></div>' +
+        (trendRows ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>阶段</th><th>AI 平台</th><th>问题</th><th>品牌提及</th><th>型号提及</th><th>正向</th><th>负面</th><th>首位</th><th>官方引用</th><th>我方内容引用</th><th>参数准确率</th></tr></thead><tbody>' + trendRows + '</tbody></table></div>'
+          : '<div class="empty-card">暂无 AI 分析记录。请先到「AI 推荐分析」录入基线回答与发布后复测回答（相同问题集），系统会自动对比。</div>') +
+      '</section>';
+
+    const rerender = () => render();
+    $('#btn-eff-refresh').addEventListener('click', rerender);
+    $('#eff-query').addEventListener('click', () => {
+      EFFECT_FILTER.productId = $('#eff-product').value;
+      EFFECT_FILTER.engine = $('#eff-engine').value;
+      EFFECT_FILTER.questionId = $('#eff-question').value;
+      EFFECT_FILTER.channel = $('#eff-channel').value;
+      EFFECT_FILTER.publicationId = $('#eff-pub').value;
+      EFFECT_FILTER.dateFrom = $('#eff-from').value;
+      EFFECT_FILTER.dateTo = $('#eff-to').value;
+      rerender();
+    });
+    $('#eff-product').addEventListener('change', (e) => {
+      EFFECT_FILTER.productId = e.target.value; EFFECT_FILTER.engine = ''; EFFECT_FILTER.questionId = '';
+      EFFECT_FILTER.channel = ''; EFFECT_FILTER.publicationId = ''; EFFECT_FILTER.dateFrom = ''; EFFECT_FILTER.dateTo = '';
+      rerender();
+    });
+    $('#eff-reset').addEventListener('click', () => {
+      EFFECT_FILTER.engine = ''; EFFECT_FILTER.questionId = ''; EFFECT_FILTER.channel = '';
+      EFFECT_FILTER.publicationId = ''; EFFECT_FILTER.dateFrom = ''; EFFECT_FILTER.dateTo = '';
+      rerender();
+    });
+
+    // 收录监测记录
+    try {
+      const mons = await api('/effect/monitor?product_id=' + encodeURIComponent(EFFECT_FILTER.productId));
+      const body = $('#eff-monitor-body');
+      if (body) {
+        body.innerHTML = mons.length ? mons.map((m) =>
+          '<tr><td class="small">' + fmtTime(m.checked_at) + '</td><td>' + esc(m.channel) + '</td>' +
+          '<td class="small">' + (m.url ? '<a href="' + esc(m.url) + '" target="_blank" rel="noopener">' + esc(m.url.slice(0, 50)) + '</a>' : '—') + '</td>' +
+          '<td>' + esc(m.index_status) + '</td><td>' + esc(m.engine || '—') + '</td><td class="small">' + esc(m.note || '') +
+          ' <button class="btn btn-sm btn-del-mon" data-id="' + m.id + '">删除</button></td></tr>').join('')
+          : '<tr><td colspan="6" class="muted small">暂无收录监测记录</td></tr>';
+        $$('.btn-del-mon', body).forEach((b) => b.addEventListener('click', async () => {
+          try { await api('/effect/monitor/' + b.dataset.id, { method: 'DELETE' }); toast('已删除'); rerender(); }
+          catch (e) { toast(e.message, 'err'); }
+        }));
+      }
+    } catch (e) { /* ignore */ }
+    $('#btn-mon-add').addEventListener('click', async () => {
+      try {
+        await api('/effect/monitor', { method: 'POST', body: {
+          product_id: Number(EFFECT_FILTER.productId),
+          channel: $('#eff-mon-channel').value,
+          url: ($('#eff-mon-url').value || '').trim(),
+          index_status: $('#eff-mon-status').value,
+          engine: ($('#eff-mon-engine').value || '').trim(),
+          note: ($('#eff-mon-note').value || '').trim(),
+        } });
+        toast('已添加收录监测记录');
+        rerender();
+      } catch (e) { toast(e.message, 'err'); }
+    });
   }
 
   window.addEventListener('hashchange', render);

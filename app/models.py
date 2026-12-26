@@ -2,7 +2,7 @@
 """商品知识库数据模型。"""
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 
 from .db import Base
@@ -48,10 +48,43 @@ class ProductParam(Base):
     source_url = Column(String(1024), default="")
     test_conditions = Column(Text, default="")         # 测试条件（原文未标注则留空）
     verified = Column(Boolean, default=False)          # 人工核对标记
+    # ---- v0.7 参数可信与版本管理 ----
+    raw_unit = Column(String(32), default="")          # 原始参数单位（原文写法）
+    evidence_quote = Column(Text, default="")          # 原文证据摘录
+    extract_method = Column(String(32), default="manual")  # rule / llm / llm_vision / manual / llm+rule
+    verify_status = Column(String(32), default="pending", index=True)  # pending / verified / conflict
+    conflict_flag = Column(Boolean, default=False)     # 数据冲突标记
+    conflict_detail = Column(Text, default="")         # 冲突详情（JSON：候选值/来源）
+    version = Column(Integer, default=1)               # 参数版本号
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     product = relationship("Product", back_populates="params")
+
+
+class ProductParamVersion(Base):
+    """参数版本历史（v0.7）：新增 / 修改 / 删除 / 基础信息同步均留快照，可追溯。"""
+    __tablename__ = "product_param_versions"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    param_id = Column(Integer, nullable=True, index=True)   # 参数删除后历史仍保留（不建 FK）
+    version = Column(Integer, default=1)
+    category = Column(String(64), default="")
+    key = Column(String(128), default="")
+    value = Column(Text, default="")
+    unit = Column(String(32), default="")
+    raw_unit = Column(String(32), default="")
+    source = Column(Text, default="")
+    source_url = Column(String(1024), default="")
+    test_conditions = Column(Text, default="")
+    evidence_quote = Column(Text, default="")
+    verify_status = Column(String(32), default="pending")
+    conflict_flag = Column(Boolean, default=False)
+    change_type = Column(String(24), default="create")      # create / update / delete / sync
+    changed_by = Column(String(64), default="")
+    change_note = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
 
 
 class ProductEvidence(Base):
@@ -134,6 +167,19 @@ class AiAnalysisRun(Base):
     missing_info_json = Column(Text, default="[]")         # 我方缺少的公开信息 [str]
     analysis_json = Column(Text, default="{}")             # 完整解析 JSON
     source = Column(String(16), default="browser")         # 录入来源
+    # ---- v0.7 效果监测指标 ----
+    question_id = Column(Integer, nullable=True, index=True)   # 关联问题库问题
+    phase = Column(String(16), default="baseline")             # baseline 基线 / post 发布后 / adhoc
+    test_batch = Column(String(64), default="")                # 同问题集测试批次
+    brand_mentioned = Column(Boolean, default=False)
+    model_mentioned = Column(Boolean, default=False)
+    positive_recommendation = Column(Boolean, default=False)
+    negative_mentioned = Column(Boolean, default=False)
+    first_recommendation = Column(Boolean, default=False)
+    official_cited = Column(Boolean, default=False)
+    content_cited = Column(Boolean, default=False)             # 是否引用我方已发布内容
+    param_accuracy = Column(Float, nullable=True)              # 商品参数准确率 0~1
+    metrics_json = Column(Text, default="{}")                  # 指标明细、参数陈述计数、引用明细
     created_at = Column(DateTime, default=utcnow)
 
 
@@ -154,7 +200,12 @@ class ContentArticle(Base):
     meta_json = Column(Text, default="{}")                   # 选项、平台匹配理由、覆盖问题、事实核对、提醒
     word_count = Column(Integer, default=0)
     source = Column(String(16), default="llm")               # llm / rule
-    status = Column(String(32), default="draft")             # draft 草稿 / approved 已审
+    status = Column(String(32), default="draft")             # draft 草稿 / pending_review / approved / rejected
+    # ---- v0.7 版本与核验 ----
+    version = Column(Integer, default=1)                     # 文章版本号（内容每次实质修改 +1）
+    approved_version = Column(Integer, nullable=True)        # 通过人工审核的版本号
+    fact_check_json = Column(Text, default="{}")             # 最近一次结构化事实核验结果
+    compliance_json = Column(Text, default="{}")             # 最近一次合规/GEO 覆盖审核结果
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -197,6 +248,12 @@ class ContentPublication(Base):
     post_id = Column(String(128), default="")               # 平台作品 ID
     result_note = Column(Text, default="")
     evidence_json = Column(Text, default="[]")              # 发布证据 [{type, value}]
+    # ---- v0.7 版本 / 快照绑定 / 幂等 ----
+    article_version = Column(Integer, default=1)               # 绑定的已审核文章版本
+    article_hash = Column(String(64), default="")              # 发布包内容哈希（防改稿后旧任务发布）
+    product_snapshot_json = Column(Text, default="{}")         # 绑定的已核验商品事实快照
+    product_snapshot_hash = Column(String(64), default="")     # 商品快照哈希
+    idempotency_key = Column(String(160), nullable=True, unique=True, index=True)  # 防重创建
     worker = Column(String(128), default="")                # 执行者（浏览器发布子Agent标识）
     claimed_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
@@ -204,3 +261,38 @@ class ContentPublication(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     article = relationship("ContentArticle", back_populates="publications")
+
+
+class DataGapTask(Base):
+    """资料补充任务（v0.7）：AI 指出我方缺失的公开信息 / 缺少证据的卖点 → 人工补证据，禁止编造。"""
+    __tablename__ = "data_gap_tasks"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    gap_type = Column(String(32), default="missing_info")   # missing_info / missing_evidence / unverified_param
+    title = Column(String(256), default="")
+    detail = Column(Text, default="")
+    source_hint = Column(Text, default="")                  # 建议从哪补（检测报告/实测/官方规格页…）
+    priority = Column(Integer, default=60)
+    status = Column(String(16), default="open", index=True)  # open / in_progress / resolved / ignored
+    related_run_id = Column(Integer, nullable=True)          # 关联 AI 分析记录
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class IndexMonitorRecord(Base):
+    """收录监测记录（模块七）：已发布内容在搜索/AI 平台是否被收录。"""
+    __tablename__ = "index_monitor_records"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    publication_id = Column(Integer, nullable=True, index=True)
+    article_id = Column(Integer, nullable=True)
+    channel = Column(String(64), default="", index=True)     # 渠道/平台 key 或名称
+    url = Column(String(1024), default="")
+    index_status = Column(String(16), default="unknown")     # indexed / not_indexed / pending / unknown
+    engine = Column(String(64), default="")                  # 监测引擎（百度/Google/豆包/DeepSeek…）
+    note = Column(Text, default="")
+    checked_by = Column(String(64), default="")
+    checked_at = Column(DateTime, default=utcnow)
+    created_at = Column(DateTime, default=utcnow)

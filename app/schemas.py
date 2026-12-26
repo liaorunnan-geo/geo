@@ -28,9 +28,11 @@ class ParamCreate(BaseModel):
     key: str
     value: str = ""
     unit: str = ""
+    raw_unit: str = ""
     source: str = ""
     source_url: str = ""
     test_conditions: str = ""
+    evidence_quote: str = ""
 
 
 class ParamUpdate(BaseModel):
@@ -38,9 +40,11 @@ class ParamUpdate(BaseModel):
     key: Optional[str] = None
     value: Optional[str] = None
     unit: Optional[str] = None
+    raw_unit: Optional[str] = None
     source: Optional[str] = None
     source_url: Optional[str] = None
     test_conditions: Optional[str] = None
+    evidence_quote: Optional[str] = None
     verified: Optional[bool] = None
 
 
@@ -86,6 +90,9 @@ class AiRunCreate(BaseModel):
     answer: str
     citations: str = ""          # 每行一条：站点|标题|链接|备注（后两项可省）
     product_id: Optional[int] = None
+    question_id: Optional[int] = None
+    phase: str = ""              # baseline 基线 / post 发布后复测 / 留空自动判断
+    test_batch: str = ""
 
 
 class ContentGenerateRequest(BaseModel):
@@ -113,6 +120,7 @@ class ContentReviewRequest(BaseModel):
 class PublishCreate(BaseModel):
     platform: str = ""          # 留空默认文章原平台
     account: str = ""
+    idempotency_key: str = ""   # 可选：幂等键，重复请求返回同一任务
 
 
 class PublishClaim(BaseModel):
@@ -126,3 +134,22 @@ class PublishResult(BaseModel):
     note: str = ""
     worker: str = ""
     evidence: Optional[list] = None
+
+
+class EffectMonitorCreate(BaseModel):
+    product_id: int
+    publication_id: Optional[int] = None
+    article_id: Optional[int] = None
+    channel: str = ""
+    url: str = ""
+    index_status: str = "unknown"   # indexed / not_indexed / pending / unknown
+    engine: str = ""
+    note: str = ""
+    checked_by: str = ""
+
+
+class GapTaskUpdate(BaseModel):
+    status: Optional[str] = None    # open / in_progress / resolved / ignored
+    priority: Optional[int] = None
+    detail: Optional[str] = None
+    source_hint: Optional[str] = None

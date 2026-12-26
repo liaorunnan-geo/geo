@@ -59,6 +59,7 @@ def run_platform_agent(ctx: dict) -> dict:
     custom = options.get("custom_persona", "") if persona["key"] == "custom" else ""
     rec = cw.recommend_platforms(
         "custom" if persona["key"] == "custom" else persona["key"], custom_text=custom,
+        signals=ctx.get("platform_signals"),
     )
     top = rec["top"]
     if req and req in PLATFORM_MAP:
@@ -149,7 +150,7 @@ def run_writing_agent(ctx: dict) -> dict:
         block = cw._norm_persona_block(persona["label"], persona["desc"], persona["traits"], persona["care"])
         _log(ctx, f"  调用 LLM（{model}）按技能「{skill['name']}」写作，目标篇幅 {platform['length']}…")
         try:
-            raw = cw.llm_write(product, block, platform, questions, extra)
+            raw = cw.llm_write(product, block, platform, questions, extra, strategy=ctx.get("strategy"))
             _log(ctx, f"  LLM 返回文章《{raw['title']}》，正文 {cw._count_words(raw['body'])} 字")
             if raw.get("replaced_internal"):
                 _log(ctx, "  已将正文中的内部用语「知识库」自动替换为「官方资料」")
@@ -175,17 +176,23 @@ def run_fact_check_agent(ctx: dict) -> dict:
     check = cw.validate_article(ctx["product"], ctx["raw"], ctx["questions"])
     ctx["check"] = check
     warnings, notes = check["warnings"], check["notes"]
-    if warnings:
-        _log(ctx, f"  事实核对：发现 {len(warnings)} 条编造风险提醒")
+    errors = check.get("errors") or []
+    if errors:
+        _log(ctx, f"  事实核对未通过：{len(errors)} 条无法核验事实（阻断正式发布，需修改后重新审核）")
+        for w in errors[:4]:
+            _log(ctx, f"    · {w}")
+    elif warnings:
+        _log(ctx, f"  事实核对：发现 {len(warnings)} 条提醒（非阻断）")
         for w in warnings[:4]:
             _log(ctx, f"    · {w}")
     else:
-        _log(ctx, "  事实核对通过：未发现编造的参数/功能/虚构体验（0 条编造风险）")
+        _log(ctx, "  事实核对通过：全部数字/功能声明均可绑定已核验知识库证据")
     if notes:
         _log(ctx, f"  另有 {len(notes)} 条换算/计算类提醒（电费、单位换算等，供人工复核）")
     return {
         "skill": skill,
-        "summary": f"编造风险 {len(warnings)} 条 · 换算提醒 {len(notes)} 条 · 事实清单 {len(check['facts_used'])} 条已核验",
+        "summary": (f"事实核验{'通过' if check.get('passed') else '未通过'} · 无法核验事实 {len(check.get('errors') or [])} 条 · "
+                    f"已绑定证据声明 {len(check.get('verified_claims') or [])} 条 · 换算提醒 {len(notes)} 条"),
     }
 
 
@@ -203,58 +210,8 @@ PLATFORM_RISK_PHRASES = [
 
 
 def compliance_scan(ctx: dict) -> dict:
-    raw, product, check = ctx["raw"], ctx["product"], ctx["check"]
-    text = "\n".join([raw.get("title", ""), raw.get("summary", ""), raw.get("body", "")])
-    issues = []
-
-    ad_hits = [p for p in AD_LAW_PHRASES if p in text]
-    if ad_hits:
-        issues.append({
-            "level": "warn", "item": "广告法极限词",
-            "detail": "命中绝对化/违禁表述：" + "、".join(ad_hits[:8]) + "；建议改为客观表述",
-        })
-
-    plat_hits = [p for p in PLATFORM_RISK_PHRASES if p.lower() in text.lower()]
-    if plat_hits:
-        issues.append({
-            "level": "warn", "item": "平台引流/敏感词",
-            "detail": "命中：" + "、".join(plat_hits[:8]) + "；请确认是否符合目标平台规则",
-        })
-
-    brand, model = (product.brand or "").strip(), (product.model or "").strip()
-    title, body = raw.get("title", ""), raw.get("body", "")
-    brand_in_title = bool((brand and brand in title) or (model and model in title))
-    brand_in_body = bool((brand and brand in body) or (model and model in body))
-    targets = ctx["questions"]
-    covered_ids = check.get("covered_question_ids") or []
-    cov_ratio = (len(covered_ids) / len(targets)) if targets else 0
-
-    if not brand_in_title:
-        issues.append({
-            "level": "info", "item": "GEO 标题",
-            "detail": "标题未出现品牌/型号，建议补上（如 品牌+型号）便于 AI 引擎识别与引用",
-        })
-    if not brand_in_body:
-        issues.append({
-            "level": "info", "item": "GEO 正文",
-            "detail": "正文未出现品牌/型号，建议至少在开头或结论补充一次",
-        })
-    if cov_ratio < 0.5:
-        issues.append({
-            "level": "warn", "item": "GEO 问题覆盖",
-            "detail": f"仅覆盖 {len(covered_ids)}/{len(targets)} 个目标用户问题（<50%），建议补充回应",
-        })
-
-    geo = {
-        "brand_in_title": brand_in_title, "brand_in_body": brand_in_body,
-        "covered": len(covered_ids), "targets": len(targets),
-        "coverage_pct": round(cov_ratio * 100),
-        "facts_used": len(check.get("facts_used") or []),
-    }
-    return {
-        "issues": issues, "ad_law_hits": ad_hits, "platform_hits": plat_hits,
-        "geo": geo, "passed": not any(i["level"] == "warn" for i in issues),
-    }
+    """合规与 GEO 覆盖检查（复用 content_writer.compliance_scan，供生成与改稿重检共用）。"""
+    return cw.compliance_scan(ctx["product"], ctx["raw"], ctx["check"], ctx["questions"])
 
 
 def run_compliance_agent(ctx: dict) -> dict:

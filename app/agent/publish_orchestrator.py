@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 
 from ..templates import PLATFORM_MAP
-from . import cover_maker, skills
+from . import cover_maker, snapshots, skills
 
 KIND_LABELS = {
     "queued": "待发布", "processing": "发布中", "published": "已发布",
@@ -176,17 +176,39 @@ def run_preflight(article, platform_key: str, account: str = "") -> dict:
     def add(cid, item, status, detail):
         checks.append({"id": cid, "item": item, "status": status, "detail": detail})
 
-    # 1 人工审核状态
+    # 1 人工审核状态（必须绑定当前文章版本）
     latest_approve = None
     for r in sorted(list(article.reviews or []), key=lambda x: x.id or 0, reverse=True):
         if r.action == "approve":
             latest_approve = r
             break
-    if article.status == "approved" and latest_approve:
+    cur_ver = getattr(article, "version", 1) or 1
+    approved_ver = getattr(article, "approved_version", None)
+    if (article.status == "approved" and latest_approve
+            and (approved_ver is None or int(approved_ver) == int(cur_ver))):
         add("review", "人工审核", "pass",
-            f"已人工审核通过（审核员：{latest_approve.reviewer or '审核员'}）")
+            f"已人工审核通过（审核员：{latest_approve.reviewer or '审核员'}，文章 v{cur_ver}）")
     else:
-        add("review", "人工审核", "warn", f"文章状态为 {article.status}，未见通过记录，请先完成人工审核")
+        add("review", "人工审核", "fail",
+            f"文章状态为 {article.status}、当前 v{cur_ver}、审核通过版本 v{approved_ver}，"
+            f"请先对当前版本完成人工审核")
+
+    # 1b 结构化事实核验（不可核验事实 → 阻断发布）
+    try:
+        fc = json.loads(getattr(article, "fact_check_json", "") or "{}")
+    except Exception:
+        fc = {}
+    if not fc:
+        fc = meta.get("fact_check") or {}
+    if fc.get("passed"):
+        add("fact_verification", "结构化事实核验", "pass",
+            f"事实核验通过（已绑定证据声明 {len(fc.get('verified_claims') or [])} 条，"
+            f"无法核验事实 0 条）")
+    else:
+        errs = fc.get("errors") or []
+        detail = "；".join(str(x) for x in errs[:2]) or "未通过结构化事实核验（商品型号/参数/单位/条件/证据）"
+        add("fact_verification", "结构化事实核验", "fail",
+            f"存在 {len(errs)} 条无法核验事实，禁止正式发布：{detail[:160]}")
 
     # 2 标题长度
     limit = pb.get("title_limit")
@@ -241,11 +263,15 @@ def run_preflight(article, platform_key: str, account: str = "") -> dict:
         + (f"；目标账号备注：{account}" if account else "；未指定账号备注"))
 
     warns_n = sum(1 for c in checks if c["status"] == "warn")
-    passed_n = len(checks) - warns_n
+    blocking_n = sum(1 for c in checks if c["status"] == "fail")
+    passed_n = len(checks) - warns_n - blocking_n
     return {
-        "checks": checks, "warnings": warns_n, "passed_count": passed_n, "total": len(checks),
-        "passed": warns_n == 0,
-        "summary": f"{passed_n}/{len(checks)} 项通过" + (f"，{warns_n} 项需注意（人工确认后可继续）" if warns_n else "，可直接发布"),
+        "checks": checks, "warnings": warns_n, "blocking": blocking_n, "passed_count": passed_n, "total": len(checks),
+        "passed": warns_n == 0 and blocking_n == 0,
+        "summary": (f"{passed_n}/{len(checks)} 项通过"
+                    + (f"，{blocking_n} 项阻断（禁止发布）" if blocking_n else "")
+                    + (f"，{warns_n} 项需注意（人工确认后可继续）" if warns_n else "")
+                    + ("" if (blocking_n or warns_n) else "，可直接发布")),
     }
 
 
@@ -349,6 +375,9 @@ def prepare_publication(article, platform_key: str, account: str = "") -> dict:
     preflight = run_preflight(article, platform_key, account)
     steps.append(_mk_step(1, "publish_preflight", sk1,
                           f"发布前检查：{preflight['summary']}", int((time.time() - t0) * 1000)))
+    if preflight.get("blocking"):
+        bad = [c for c in preflight["checks"] if c["status"] == "fail"]
+        raise ValueError("发布前检查阻断：" + "；".join(f"{c['item']}：{c['detail']}" for c in bad))
 
     # ② 发布包组装子Agent
     t0 = time.time()
@@ -477,3 +506,37 @@ def record_result(pub, status: str, url: str = "", post_id: str = "", note: str 
     pub.finished_at = now
     pub.meta_json = json.dumps(meta, ensure_ascii=False)
     return meta
+
+
+# ---------------------------------------------------------------- 版本 / 快照绑定校验（v0.7）
+
+def publication_binding_issues(pub, article, product) -> list:
+    """发布任务绑定的文章版本 / 内容哈希 / 商品快照是否仍与当前一致；返回不一致原因列表。"""
+    issues = []
+    if article is None:
+        return ["文章不存在"]
+    if article.status != "approved":
+        issues.append(f"文章当前状态为 {article.status}（非 approved）")
+    cur_ver = int(getattr(article, "version", 1) or 1)
+    pub_ver = int(getattr(pub, "article_version", 1) or 1)
+    if pub_ver != cur_ver:
+        issues.append(f"文章版本已变更：任务绑定 v{pub_ver}，当前 v{cur_ver}")
+    if getattr(article, "approved_version", None) is not None and int(article.approved_version) != cur_ver:
+        issues.append(f"当前版本 v{cur_ver} 尚未通过人工审核（approved_version=v{article.approved_version}）")
+    pub_hash = getattr(pub, "article_hash", "") or ""
+    if pub_hash:
+        cur_hash = snapshots.article_content_hash(article)
+        if pub_hash != cur_hash:
+            issues.append("文章内容与发布任务绑定的内容哈希不一致（改稿后旧任务失效）")
+    try:
+        fc = json.loads(getattr(article, "fact_check_json", "") or "{}")
+    except Exception:
+        fc = {}
+    if not fc.get("passed"):
+        issues.append("文章当前版本未通过结构化事实核验")
+    snap_hash = getattr(pub, "product_snapshot_hash", "") or ""
+    if snap_hash and product is not None:
+        cur_snap = snapshots.product_snapshot_hash(product)
+        if snap_hash != cur_snap:
+            issues.append("商品已核验数据快照已变化（发布任务绑定的商品数据已过期）")
+    return issues

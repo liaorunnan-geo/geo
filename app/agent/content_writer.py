@@ -1,18 +1,15 @@
 # -*- coding: utf-8 -*-
-"""内容生产 Agent（模块四）。
+"""内容生产 Agent（模块四，v0.7）。
 
-流程：目标人群 → Agent 匹配适配平台（小红书 / 知乎 / 今日头条 / 抖音 / 什么值得买 / B站 / 公众号）
-→ 基于商品知识库（唯一事实来源）+ 用户问题库（消费者会问 AI 的问题）
-→ 按平台风格生成文章 + 事实核对（不编造参数/功能/数据）。
-未配置 LLM 时回退规则模板。
+流程：目标人群 → 平台策略（v0.7 综合人群/历史/AI 引用信号）→ 已核验商品知识库（唯一事实来源，仅 verified）
++ 用户问题库 + GEO 策略上下文（竞品/引用/缺口/历史效果）→ 生成文章 → 结构化事实核验 + 合规审核 → 人工审核。
+未配置 LLM 时回退规则模板（仅复述已核验参数）。
 """
 import json
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
-from ..db import SessionLocal
-from ..models import CollectionJob, ContentArticle, Product, UserQuestion
 from ..templates import (
     CATEGORIES,
     PERSONA_MAP,
@@ -20,7 +17,7 @@ from ..templates import (
     PLATFORM_MAP,
     PLATFORMS,
 )
-from . import llm
+from . import factlib, llm
 
 # ---------------------------------------------------------------- 人群 → 平台匹配
 
@@ -42,8 +39,30 @@ def match_persona_from_text(text: str) -> str:
     return "general"
 
 
-def recommend_platforms(persona_key: str, custom_text: str = "") -> dict:
-    """按人群的活跃平台顺位给出平台推荐（规则匹配，第 1 个为主阵地）。"""
+def _disabled_platforms() -> dict:
+    try:
+        from . import publish_orchestrator
+        return dict(publish_orchestrator.DISABLED_PLATFORMS)
+    except Exception:
+        return {}
+
+
+def _empty_signal(sig) -> bool:
+    if not isinstance(sig, dict):
+        return True
+    return not any([
+        sig.get("ai_citations"), sig.get("history_cited"),
+        sig.get("indexed"), sig.get("not_indexed"),
+        sig.get("history_effect_delta") is not None,
+    ])
+
+
+def recommend_platforms(persona_key: str, custom_text: str = "", signals: dict = None) -> dict:
+    """平台推荐 v0.7：人群顺位基础分 + AI 实际引用来源 + 历史内容被引用 + 渠道收录 + 历史发布效果 + 是否允许发布。
+
+    - 无历史信号（signals 为空或全为 0/None）→ 100% 沿用原固定顺位规则（冷启动）。
+    - 已停用渠道（如小红书）→ 置底、disabled=True、绝不成为自动首选。
+    """
     pkey = (persona_key or "general").strip()
     custom = (custom_text or "").strip()
     matched_from = ""
@@ -56,43 +75,113 @@ def recommend_platforms(persona_key: str, custom_text: str = "") -> dict:
         persona_label = persona["name"]
         pkey = persona["key"]
 
+    disabled = _disabled_platforms()
+    signals = signals or {}
+    signal_available = any(not _empty_signal(v) for v in signals.values())
+
     pref = list(persona.get("platforms") or [])
     recs = []
     for idx, key in enumerate(pref):
         pl = PLATFORM_MAP.get(key)
         if not pl:
             continue
-        score = 100 - idx * 8
-        if idx == 0:
-            reason = f"「{persona_label}」的主要活跃平台（首选主阵地）：{pl['audience']}"
-        else:
-            reason = f"「{persona_label}」的常看平台（第 {idx + 1} 顺位）：{pl['audience']}"
         recs.append({
-            "key": pl["key"], "name": pl["name"], "score": score,
-            "recommended": idx == 0, "reason": reason,
+            "key": pl["key"], "name": pl["name"], "base_score": 100 - idx * 8,
+            "score": 100 - idx * 8, "recommended": idx == 0, "disabled": False,
+            "reason": (f"「{persona_label}」的主要活跃平台（首选主阵地）：{pl['audience']}" if idx == 0
+                       else f"「{persona_label}」的常看平台（第 {idx + 1} 顺位）：{pl['audience']}"),
             "title_rule": pl["title_rule"], "length": pl["length"],
+            "signals": {},
         })
     for key, pl in PLATFORM_MAP.items():
         if key in pref:
             continue
         recs.append({
-            "key": pl["key"], "name": pl["name"], "score": 40,
-            "recommended": False,
+            "key": pl["key"], "name": pl["name"], "base_score": 40, "score": 40,
+            "recommended": False, "disabled": False,
             "reason": f"备选渠道（不是「{persona_label}」的主要阵地，可手动切换）：{pl['audience']}",
             "title_rule": pl["title_rule"], "length": pl["length"],
+            "signals": {},
         })
-    recs.sort(key=lambda x: -x["score"])
+
+    # 仅当存在历史信号时叠加（冷启动不改变原有排序）
+    if signal_available:
+        for r in recs:
+            s = signals.get(r["key"]) or {}
+            ai_sig = min(20.0, 5.0 * float(s.get("ai_citations") or 0))
+            hist_cited = min(15.0, 5.0 * float(s.get("history_cited") or 0))
+            idx_bonus = 8.0 if s.get("indexed") else (-6.0 if s.get("not_indexed") else 0.0)
+            delta = s.get("history_effect_delta")
+            effect_bonus = 0.0
+            if delta is not None:
+                effect_bonus = max(-10.0, min(15.0, float(delta) * 50.0))
+            bonus = ai_sig + hist_cited + idx_bonus + effect_bonus
+            r["score"] = round(float(r["base_score"]) + bonus, 2)
+            r["signals"] = {
+                "ai_citations": int(s.get("ai_citations") or 0),
+                "history_cited": int(s.get("history_cited") or 0),
+                "indexed": int(s.get("indexed") or 0),
+                "not_indexed": int(s.get("not_indexed") or 0),
+                "index_status": s.get("index_status") or "",
+                "history_effect_delta": delta,
+                "bonus": round(bonus, 2),
+            }
+            if any(v for v in (s.get("ai_citations"), s.get("history_cited"),
+                               s.get("indexed"), s.get("not_indexed"))
+                   ) or delta is not None:
+                r["reason"] += (f"｜信号：AI 引用来源 {int(s.get('ai_citations') or 0)} 次、"
+                                f"历史内容被引用 {int(s.get('history_cited') or 0)} 次、"
+                                f"收录 {int(s.get('indexed') or 0)}/{int(s.get('indexed') or 0) + int(s.get('not_indexed') or 0)}"
+                                + (f"、效果变化 {float(delta) * 100:+.1f}pp" if delta is not None else ""))
+
+    # 停用渠道置底且禁止自动首选
+    for r in recs:
+        reason = disabled.get(r["key"])
+        if reason:
+            r["disabled"] = True
+            r["disabled_reason"] = reason
+            r["recommended"] = False
+            r["score"] = -1
+            r["reason"] = f"已停用发布渠道：{reason}"
+
+    enabled = [r for r in recs if not r.get("disabled")]
+    disabled_recs = [r for r in recs if r.get("disabled")]
+    # 稳定排序：先启用按分数降序（同分保持原顺位），停用在后
+    order = {r["key"]: i for i, r in enumerate(recs)}
+    enabled.sort(key=lambda r: (-r["score"], order.get(r["key"], 99)))
+    for i, r in enumerate(enabled):
+        r["recommended"] = (i == 0)
+    recs = enabled + disabled_recs
     return {
         "persona": pkey, "persona_label": persona_label,
         "matched_from": matched_from, "recommendations": recs,
         "top": recs[0] if recs else None,
+        "signals_applied": bool(signal_available),
+        "algorithm": "v0.7 人群顺位基础分 + AI 引用来源/历史内容被引/渠道收录/历史效果信号（无历史数据时冷启动沿用原规则；停用渠道不参与首选）",
     }
 
 
-# ---------------------------------------------------------------- 商品知识库上下文
+# ---------------------------------------------------------------- 商品知识库上下文（仅已核验事实）
 
-def build_product_context(p: Product) -> str:
-    """商品知识库（唯一事实来源）→ LLM 文本。"""
+def verified_price(product):
+    """已核验的售价（来自已核验的「售价」参数）；无则返回空串。"""
+    for p in getattr(product, "params", None) or []:
+        if not getattr(p, "verified", False):
+            continue
+        if str(getattr(p, "verify_status", "") or "") == "conflict":
+            continue
+        if str(getattr(p, "key", "") or "") in ("售价", "价格"):
+            val = str(getattr(p, "value", "") or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def build_product_context(p, verified_only: bool = True) -> str:
+    """商品知识库（唯一事实来源）→ LLM 文本；默认只使用已核验参数。"""
+    params = [x for x in (getattr(p, "params", None) or []) if (not verified_only) or bool(getattr(x, "verified", False))]
+    if verified_only:
+        params = [x for x in params if str(getattr(x, "verify_status", "") or "") != "conflict"]
     lines = [f"商品名称：{p.name}"]
     head = []
     if p.category:
@@ -101,38 +190,45 @@ def build_product_context(p: Product) -> str:
         head.append(f"品牌：{p.brand}")
     if p.model:
         head.append(f"型号：{p.model}")
-    if p.price:
-        head.append(f"售价：{p.price} 元")
+    price = verified_price(p) if verified_only else (p.price or "")
+    if price:
+        head.append(f"售价：{price} 元")
     if p.release_date:
         head.append(f"上市时间：{p.release_date}")
     if head:
         lines.append(" ｜ ".join(head))
     by_cat = {}
-    for x in p.params:
+    for x in params:
         by_cat.setdefault(x.category, []).append(x)
     for c in CATEGORIES:
         items = by_cat.get(c) or []
         if not items:
             continue
-        lines.append(f"【{c}】")
+        lines.append(f"【{c}】（已核验）" if verified_only else f"【{c}】")
         for x in sorted(items, key=lambda x: x.id or 0):
             unit = f" {x.unit}" if x.unit else ""
-            lines.append(f"- {x.key}：{x.value}{unit}")
+            cond = f"（测试条件：{x.test_conditions}）" if getattr(x, "test_conditions", "") else ""
+            lines.append(f"- {x.key}：{x.value}{unit}{cond}")
+    if verified_only and len(lines) <= 2:
+        lines.append("（暂无已核验参数）")
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 写作 Prompt
 
-WRITE_PROMPT = """你是资深的 GEO（生成式引擎优化）内容策略专家，同时是「__PLATFORM_NAME__」平台的资深创作者。请根据目标人群、商品知识库和用户问题，写一篇符合「__PLATFORM_NAME__」平台风格、稍作修改即可发布的文章。
+WRITE_PROMPT = """你是资深的 GEO（生成式引擎优化）内容策略专家，同时是「__PLATFORM_NAME__」平台的资深创作者。请根据目标人群、已核验的商品知识库、用户问题与 GEO 策略上下文，写一篇符合「__PLATFORM_NAME__」平台风格、稍作修改即可发布的文章。
 
 【目标人群】
 __PERSONA__
 
-【商品知识库（唯一事实来源；只能使用这里出现的事实与数据）】
+【已核验商品知识库（唯一事实来源；只能使用这里出现且已核验的事实与数据）】
 __PRODUCT__
 
 【用户问题库里消费者会问 AI 的问题（把这些问题自然融入文章，让文章能直接回答它们，提升被 AI 引擎引用的概率）】
 __QUESTIONS__
+
+【GEO 策略上下文（来自 AI 推荐分析 / 缺口分析 / 历史效果，仅用于选题与写作角度，不是商品事实）】
+__STRATEGY__
 
 【平台内容规范：__PLATFORM_NAME__】
 - 读者画像：__PLATFORM_AUDIENCE__
@@ -143,14 +239,15 @@ __QUESTIONS__
 - 平台禁忌：__PLATFORM_AVOID__
 
 【写作红线（必须遵守）】
-1. 严禁编造：知识库里没有的参数、功能、认证、实测数据、销量、用户评价、促销价、竞品参数一律不能写；尤其不得声称知识库未提供的「电机类型（交流/直流变频/无刷）、能效等级、定时、遥控、摇头、智能控制、APP/WiFi、实测分贝、用户好评」等卖点；也不要编造未经证实的行业阈值、竞品或环境参考数值（如「选 60W 以下」「7 档以上」「普通空调约 45dB」）；做类比时只用定性说法（如「相当于正常交谈声」「接近翻书声」）。
-2. 消费者关心但知识库未提供的信息：可以提醒「选购时建议向客服确认」，但不得给出我方的具体数值或肯定结论；涉及竞品只做类型/品类层面的客观讨论，不编造任何品牌型号的参数与评价。
-3. 可以用生活化语言解释参数含义，但计算必须严谨（例如按 50W 粗算耗电时，先写明电价/时长是「假设」，不得写成个人实测账单）；不得虚构第一人称使用经历、室友/朋友/家人评价、实测过程、销量、购买链接或优惠活动；不得使用「最」「第一」「顶级」「绝对」「全网最低」等绝对化/违禁用语。
+1. 严禁编造：知识库里没有或未核验的参数、功能、认证、实测数据、销量、用户评价、促销价、竞品参数一律不能写；尤其不得声称知识库未提供的「电机类型（交流/直流变频/无刷）、能效等级、定时、遥控、摇头、智能控制、APP/WiFi、实测分贝、用户好评」等卖点；也不要编造未经证实的行业阈值、竞品或环境参考数值（如「选 60W 以下」「7 档以上」「普通空调约 45dB」）；做类比时只用定性说法（如「相当于正常交谈声」「接近翻书声」）。
+2. 消费者关心但知识库未提供/未核验的信息（即策略上下文里的「公开信息缺口」）：只能提醒「选购时建议向客服确认」，不得给出我方的具体数值或肯定结论；涉及竞品只做类型/品类层面的客观讨论，不得编造任何品牌型号的参数与评价。
+3. 可以用生活化语言解释参数含义，但计算必须严谨（例如按已核验功率粗算耗电时，先写明电价/时长是「假设」，不得写成个人实测账单）；不得虚构第一人称使用经历、室友/朋友/家人评价、实测过程、销量、购买链接或优惠活动；不得使用「最」「第一」「顶级」「绝对」「全网最低」等绝对化/违禁用语。
 4. 自然植入品牌 + 型号 + 关键参数 + 目标问题关键词，便于 AI 搜索引擎摘录引用；不要堆砌关键词，不写成官方说明书。
-5. 只讲知识库中存在的功能。知识库没写「定时」「遥控」就绝对不能声称产品支持；需要提及时，面向读者写「官方参数未标注，建议向客服确认」。
+5. 只讲已核验知识库中存在的功能。未核验/未写「定时」「遥控」就绝对不能声称产品支持；需要提及时，面向读者写「官方参数未标注，建议向客服确认」。
 6. 禁止虚构亲身经历：不得使用「亲测 / 实测 / 自用 / 我试过 / 我用了 / 我家娃和婆婆都睡得沉」等第一人称使用体验或他人证言；标题也不要出现「亲测 / 实测」。想贴近读者时，用第二人称场景建议（「如果你住宿舍…」「建议睡前先开一档试试」）。
 7. 不得写入任何 URL / 商品链接（知识库未提供时）；文章直接用于发布，不需要附链接。
 8. 标题和正文面向普通读者，禁止出现「知识库」「参数表」「模块」「查询数据」等内部术语；表达「没有依据」时写「官方参数未标注 / 详情页未写明」。
+9. 策略上下文中的竞品参数/理由/引用文章只是选题参考，不属于我方事实，不能写成「我方产品也具备…」。
 __EXTRA__
 
 【输出】严格输出 JSON（不要 markdown 代码块、不要任何解释文字）：
@@ -161,9 +258,45 @@ __EXTRA__
   "tags": ["话题标签或关键词", "4~8 个（不带#号）"],
   "cover_text": "封面/配图文字建议（可选，一句话）",
   "covered_questions": ["文章实际回应了的问题（从上面问题列表原文复制，1~6 个）"],
-  "facts_used": [{"key": "使用的知识库参数名", "value": "使用的具体数值+单位"}],
+  "facts_used": [{"key": "使用的已核验参数名", "value": "使用的具体数值+单位"}],
   "self_check": "一句话确认本文没有编造知识库以外的参数"
 }"""
+
+
+def format_strategy_brief(strategy: dict) -> str:
+    """把 GEO 策略上下文转成给 LLM 的文本（只用于选题/角度，不是商品事实）。"""
+    if not strategy:
+        return "（无历史 AI 分析数据；按冷启动策略：仅使用已核验参数与用户问题，不得编造）"
+    lines = []
+    comps = strategy.get("competitors") or []
+    if comps:
+        lines.append("【AI 当前推荐竞品（仅用于选题，不可写成我方参数）】")
+        for x in comps[:6]:
+            nm = " ".join(v for v in (x.get("brand"), x.get("model")) if v) or x.get("name", "")
+            rs = x.get("reasons") or []
+            lines.append(f"- {nm}（出现 {x.get('count', 0)} 次）" + (f"：{'；'.join(rs[:2])}" if rs else ""))
+    reasons = strategy.get("competitor_reasons") or []
+    if reasons:
+        lines.append("【竞品被推荐的原因 / AI 的选购标准】" + "；".join(reasons[:8]))
+    citations = strategy.get("citations") or []
+    if citations:
+        lines.append("【AI 实际引用的网站/文章（可参考渠道与选题，不得编造链接）】")
+        for c in citations[:8]:
+            lines.append(f"- {c.get('site', '')}｜{str(c.get('title', ''))[:50]}" + (f"｜{c.get('url', '')}" if c.get("url") else ""))
+    gaps = strategy.get("missing_info") or []
+    if gaps:
+        lines.append("【我方商品缺少的公开信息（资料补充任务，禁止编造，只能提醒向客服确认）】")
+        for g in gaps[:10]:
+            lines.append(f"- {g}")
+    hist = strategy.get("history_effect") or {}
+    if hist:
+        lines.append("【历史发布与效果】" + json.dumps(hist, ensure_ascii=False)[:300])
+    topics = strategy.get("topics") or []
+    if topics:
+        lines.append("【建议选题方向（优先回应，但只能基于已核验事实）】")
+        for t in topics[:6]:
+            lines.append(f"- {t.get('topic', '')}（{t.get('reason', '')}）")
+    return "\n".join(lines) if lines else "（暂无 AI 分析 / 发布历史数据）"
 
 
 def _strip_fences(content: str) -> str:
@@ -236,12 +369,14 @@ def _parse_article(content: str) -> dict:
     }
 
 
-def llm_write(product: Product, persona_block: str, platform: dict, questions, extra: str = "") -> dict:
+def llm_write(product, persona_block: str, platform: dict, questions, extra: str = "",
+              strategy: dict = None) -> dict:
     prompt = (WRITE_PROMPT
               .replace("__PLATFORM_NAME__", platform["name"])
               .replace("__PERSONA__", persona_block)
-              .replace("__PRODUCT__", build_product_context(product))
+              .replace("__PRODUCT__", build_product_context(product, verified_only=True))
               .replace("__QUESTIONS__", _questions_block(questions))
+              .replace("__STRATEGY__", format_strategy_brief(strategy or {}))
               .replace("__PLATFORM_AUDIENCE__", platform["audience"])
               .replace("__PLATFORM_STYLE__", platform["style"])
               .replace("__PLATFORM_TITLE__", platform["title_rule"])
@@ -251,7 +386,7 @@ def llm_write(product: Product, persona_block: str, platform: dict, questions, e
               .replace("__EXTRA__", ("\n【本次额外要求】\n" + extra.strip()[:500]) if extra.strip() else ""))
     content = llm._post_chat(
         [
-            {"role": "system", "content": "你是严谨的 GEO 内容创作专家，只依据给定的商品知识库写作，只输出严格 JSON。"},
+            {"role": "system", "content": "你是严谨的 GEO 内容创作专家，只依据给定的已核验商品知识库写作，只输出严格 JSON。"},
             {"role": "user", "content": prompt},
         ],
         max_tokens=4200,
@@ -260,69 +395,77 @@ def llm_write(product: Product, persona_block: str, platform: dict, questions, e
     return _parse_article(content)
 
 
-# ---------------------------------------------------------------- 规则兜底（未配置 LLM）
+# ---------------------------------------------------------------- 规则兜底（未配置 LLM，仅已核验事实）
 
-def rule_write(product: Product, persona: dict, platform: dict, questions) -> dict:
+def rule_write(product, persona: dict, platform: dict, questions, strategy: dict = None) -> dict:
     brand = product.brand or ""
     model = product.model or ""
     name = product.name or "这款电风扇"
     title_base = f"{brand}{model}".strip() or name
     facts = []
     for x in sorted(product.params, key=lambda x: x.id or 0):
-        if x.category == "基础信息" and x.key in ("品牌", "型号", "名称"):
+        if not bool(getattr(x, "verified", False)):
+            continue
+        if str(getattr(x, "verify_status", "") or "") == "conflict":
+            continue
+        if x.category == "基础信息" and x.key in ("品牌", "型号", "名称", "售价"):
             continue
         unit = f" {x.unit}" if x.unit else ""
-        facts.append(f"{x.key}：{x.value}{unit}")
-    fact_text = "；".join(facts[:10]) or "参数待补充"
+        cond = f"（{x.test_conditions}）" if getattr(x, "test_conditions", "") else ""
+        facts.append(f"{x.key}：{x.value}{unit}{cond}")
+    if not facts:
+        raise RuntimeError("没有已核验的技术/功能参数可用于生成正文；请先在商品知识库核验参数")
+    fact_text = "；".join(facts[:10])
     qtext = "；".join(q.question for q in questions[:5]) or "日常选购怎么选"
-    price = f"{product.price} 元" if product.price else "官方定价"
+    vprice = verified_price(product)
+    price = f"{vprice} 元" if vprice else ""
+    price_cn = f"售价 {price}，" if price else ""
+    price_tail = f"价格 {price}，" if price else "价格以官方页面为准，"
 
     if platform["key"] in ("xiaohongshu", "douyin"):
-        title = f"{persona['name']}必看｜{title_base}真实参数分享"
+        title = f"{persona['name']}必看｜{title_base}已核验参数分享"
         body = (
             f"最近被问爆的问题：{qtext}\n\n"
-            f"今天把自己整理的 {title_base} 参数分享给大家👇\n\n"
+            f"今天把 {title_base} 官方已核验的参数整理出来分享给大家👇\n\n"
             f"📌 {fact_text}\n\n"
             f"💡 适合人群：{persona['name']}——{persona['care']}\n\n"
-            f"⚠️ 选购提醒：以上仅为官方标注参数，实际体验建议结合场景看待。\n\n"
+            f"⚠️ 选购提醒：以上仅为官方已核验参数，未标注的信息建议下单前向客服确认。\n\n"
             f"#电风扇推荐 #{product.category or '电风扇'} #选购攻略"
         )
     elif platform["key"] in ("zhihu", "smzdm"):
-        title = f"{title_base} 值不值得买？{price}参数逐项解读"
+        title = f"{title_base} 值不值得买？{price}已核验参数逐项解读".strip()
         body = (
-            f"结论先行：{title_base}（售价 {price}）是一台参数标注明晰的{product.category or '电风扇'}，"
+            f"结论先行：{title_base}（{price_cn}官方已核验参数）是一台参数标注清晰的{product.category or '电风扇'}，"
             f"适合关注{persona['care']}的人群。\n\n"
-            f"一、核心参数速览\n{fact_text}\n\n"
+            f"一、核心参数速览（均为已核验官方标注）\n{fact_text}\n\n"
             f"二、消费者关心的问题\n{qtext}\n\n"
             f"三、适合人群\n{persona['name']}：{persona['desc']}\n\n"
-            f"四、购买建议\n参数之外的信息（如能效等级、实测噪声、售后政策）建议向客服确认。"
+            f"四、购买建议\n参数之外的信息（如能效等级、实测噪声、售后政策）官方参数未标注，建议向客服确认。"
         )
     else:  # toutiao / wechat / bilibili
-        title = f"{title_base}电风扇值不值得买？{price}，这些参数要看明白"
+        title = f"{title_base}电风扇值不值得买？{price}，这些参数要看明白".strip("，").strip()
         body = (
             f"家里想添一台电风扇，很多人都会问：{qtext}\n\n"
-            f"今天拿 {title_base} 举例，把参数用大白话讲清楚。\n\n"
+            f"今天拿 {title_base} 举例，把官方已核验的参数用大白话讲清楚。\n\n"
             f"一、关键参数\n{fact_text}\n\n"
             f"二、适合哪些家庭\n{persona['name']}，{persona['desc']}。\n\n"
-            f"三、购买建议\n价格 {price}，下单前建议把没写明的信息向客服确认清楚。"
+            f"三、购买建议\n{price_tail}下单前建议把没写明的信息向客服确认清楚。"
         )
+    tags = [x for x in [(product.brand or ""), (product.model or ""), (product.category or "电风扇"), "选购指南"] if x]
+    dedup_tags = []
+    for t in tags:
+        if t not in dedup_tags:
+            dedup_tags.append(t)
     return {
-        "title": title[:150], "summary": f"{title_base} 参数速览与适用人群解读",
-        "body": body, "tags": [x for x in [(product.brand or ""), (product.category or "电风扇"), "选购指南"] if x],
+        "title": title[:150], "summary": f"{title_base} 已核验参数速览与适用人群解读",
+        "body": body, "tags": dedup_tags,
         "cover_text": title[:60], "covered_questions": [q.question for q in questions[:5]],
         "facts_used": [{"key": f.split("：", 1)[0], "value": f.split("：", 1)[1]} for f in facts[:10] if "：" in f],
-        "self_check": "规则模板仅复述知识库参数",
+        "self_check": "规则模板仅复述已核验官方参数",
     }
 
 
-# ---------------------------------------------------------------- 事实核对（防编造）
-
-NUM_UNIT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(W|瓦特?|dB|分贝|kg|公斤|mm|毫米|cm|厘米|m³/min|m3/min|立方米/分钟|档|片|元|块钱|块|度)",
-    re.IGNORECASE,
-)
-# 换算/计算类单位（电价×功率、mm→cm 等假设推导）单独记为「换算提醒」，不与编造参数混在一起
-NOTE_UNITS = {"cm", "厘米", "元", "块钱", "块", "度"}
+# ---------------------------------------------------------------- 事实核对（v0.7 结构化）
 
 # 知识库未提供却出现在文章里的能力/资质宣称 → 提醒核对
 FEATURE_CLAIMS = [
@@ -332,7 +475,6 @@ FEATURE_CLAIMS = [
     "质保", "保修",
 ]
 
-# 虚构亲身使用体验 / 他人证言（文章基于知识库参数，不是真实测评）
 EXPERIENCE_CLAIMS = [
     "亲测", "实测", "我试过", "我用了", "我入手", "我家用了", "自用了一段时间", "自用感受", "自用体验",
     "用了半个月", "用了一个月", "用了三个月", "入手一个月",
@@ -341,9 +483,25 @@ EXPERIENCE_CLAIMS = [
 TESTIMONIAL_RE = re.compile(
     r"(室友|朋友|家人|老公|老婆|婆婆|妈妈|爸爸|闺蜜|同事|娃|孩子)[^。！？\n]{0,8}(说|反馈|表示|觉得|睡得|很喜欢|都夸)"
 )
-
-# 面向读者的文章里不应出现的内部术语
 INTERNAL_TERMS = ["知识库", "六类模板", "模块二", "模块三"]
+
+_NEG_WORDS = ("没有", "没写", "不含", "不支持", "不具备", "不带", "缺少", "并无", "无此",
+              "未提供", "未配", "未标注", "未体现", "未注明", "未说明", "未写明", "未提及", "未提到", "未搭载",
+              "不是", "并非", "而非", "别指望", "暂无", "不提供", "不适合", "无需", "不需要",
+              "如需", "如需要", "若需", "如果需", "是否支持", "是否具备", "确认是否", "建议向",
+              "非最低", "非实测", "非实验室", "非官方")
+
+FEE_CONTEXT = ("电费", "电价", "度电", "耗电", "用电", "每晚", "一晚", "一晚", "一年", "夏天", "冬天",
+               "折算", "估算", "假设", "平均每天", "每小时", "每小时")
+DISCOUNT_CONTEXT = ("优惠", "立减", "满减", "券", "返现", "补贴", "省下", "节省", "便宜了", "折扣")
+BUDGET_CONTEXT = ("预算", "以内", "以下", "左右", "不超过", "元内", "价位", "不到")
+PRICE_CLAIM_CONTEXT = ("售价", "价格", "定价", "到手价", "官方价", "报价", "现价", "仅需", "只要", "原价", "划线价", "指导价")
+
+_FAMILY_DEFAULT_KEYS = {
+    "noise": ("噪声",), "power": ("功率",), "airflow": ("风量",), "mass": ("重量",),
+    "length": ("尺寸",), "gear": ("风速档位",), "blade": ("扇叶数量",), "price": ("售价",),
+    "time": ("定时",),
+}
 
 
 def _norm_text(s: str) -> str:
@@ -356,13 +514,6 @@ def _contains_ci(text: str, word: str) -> bool:
     return word in (text or "")
 
 
-_NEG_WORDS = ("没有", "没写", "不含", "不支持", "不具备", "不带", "缺少", "并无", "无此",
-              "未提供", "未配", "未标注", "未体现", "未注明", "未说明", "未写明", "未提及", "未提到", "未搭载",
-              "不是", "并非", "而非", "别指望", "暂无", "不提供", "不适合", "无需", "不需要",
-              "如需", "如需要", "若需", "如果需", "是否支持", "是否具备", "确认是否", "建议向",
-              "非最低", "非实测", "非实验室", "非官方")
-
-
 def _claim_asserted(text: str, claim: str) -> bool:
     """文章是否「肯定地宣称」了某能力（否定句如「它没有定时」「未标注是否支持定时」不算宣称）。"""
     hay = text.lower() if claim.isascii() else text
@@ -373,12 +524,10 @@ def _claim_asserted(text: str, claim: str) -> bool:
         if i < 0:
             return False
         before = text[max(0, i - 30):i]
-        # 只看同一句内的否定（避免上一句的否定词误伤本句）
         for sep in ("。", "！", "？", "\n", "；", ";"):
             if sep in before:
                 before = before.rsplit(sep, 1)[-1]
         after = text[i + len(needle): i + len(needle) + 40]
-        # 只看同一句内的后续（避免下一句的否定词误伤）
         for sep in ("。", "！", "？", "\n", "；", ";"):
             if sep in after:
                 after = after.split(sep, 1)[0]
@@ -388,21 +537,6 @@ def _claim_asserted(text: str, claim: str) -> bool:
         if not negated:
             return True
         idx = i + len(needle)
-
-
-def _num_canon(n: str) -> str:
-    try:
-        return "%g" % float(n)
-    except Exception:
-        return str(n)
-
-
-def _kb_text(product: Product) -> str:
-    parts = [product.name or "", product.brand or "", product.model or "", product.category or "",
-             product.price or "", product.release_date or ""]
-    for x in product.params:
-        parts.extend([x.category or "", x.key or "", x.value or "", x.unit or ""])
-    return " ".join(parts)
 
 
 def match_covered(covered_questions, questions) -> list:
@@ -427,50 +561,206 @@ def match_covered(covered_questions, questions) -> list:
     return ids
 
 
-def validate_article(product: Product, article: dict, questions) -> dict:
-    """事实核对：正文数字/能力宣称/体验表述/链接是否能在知识库找到依据；事实清单逐条核验。
+def _fact_negative_value(value: str) -> bool:
+    v = str(value or "").strip().lower()
+    return v in ("不支持", "无", "否", "没有", "不具备", "不带", "false", "no", "0", "") or v.startswith("不支持")
 
-    返回 warnings（编造风险，硬提醒）与 notes（电价/单位换算等推导数值，换算提醒）。
+
+def _feature_support(claim: str, facts: list):
+    """返回 (supported_positive, explicit_negative, matched_fact)。"""
+    for f in facts:
+        val = str(f.get("value") or "")
+        key = str(f.get("key") or "")
+        # 1) 值里直接出现该能力（如 电机类型=直流无刷电机 ← 宣称「直流无刷」）
+        if _contains_ci(val, claim) and not _fact_negative_value(val):
+            return True, False, f
+        # 2) 参数名就是该能力（如 遥控=支持 / 遥控=不支持）
+        if claim in key or key in claim:
+            if _fact_negative_value(val):
+                return False, True, f
+            if val.strip() not in ("", "0"):
+                return True, False, f
+    return False, False, None
+
+
+def _clause_around(text: str, start: int, end: int) -> str:
+    """取声明所在小句（按 ，,、；;。！？换行 切分，但括号内的逗号不切），避免相邻小句的测试条件/参数名串扰。"""
+    delims = "，,、；;。\n！？!?"
+    l = start
+    depth = 0
+    while l > 0:
+        ch = text[l - 1]
+        if ch in "）)":
+            depth += 1
+        elif ch in "（(":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in delims:
+            break
+        l -= 1
+    r = end
+    depth = 0
+    while r < len(text):
+        ch = text[r]
+        if ch in "（(":
+            depth += 1
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch in delims:
+            break
+        r += 1
+    return text[l:r].strip()
+
+
+def validate_article(product, article: dict, questions) -> dict:
+    """结构化事实核验（v0.7）：商品型号 + 参数名称 + 参数值 + 单位 + 测试条件 + 证据来源。
+
+    规则：
+    - 只认可「已核验（verified=True 且非 conflict）」商品事实；用户问题里的数字**绝不**作为商品事实；
+    - 文章里的数字+单位声明必须匹配到已核验事实（同物理量单位、同数值、若上下文有参数名/测试条件则一并匹配）；
+    - 功能/资质类宣称必须能在已核验事实找到支持，未核验或与知识库相反即失败；
+    - LLM 自报 facts_used 每条必须绑定已核验参数及证据；
+    - 无法核验的事实进入 errors（passed=False），**阻止正式发布**；电费/优惠换算等推导数值进入 notes。
     """
-    kb = _kb_text(product)
-    kb_nums = {_num_canon(x) for x in re.findall(r"\d+(?:\.\d+)?", kb)}
-    q_nums = set()
-    for q in questions:
-        q_nums.update(_num_canon(x) for x in re.findall(r"\d+(?:\.\d+)?", q.question or ""))
-    allowed = kb_nums | q_nums
+    facts = factlib.build_verified_facts(product)
+    model = str(getattr(product, "model", "") or "").strip()
+    text = "\n".join([article.get("title") or "", article.get("summary") or "", article.get("body") or ""])
 
-    text = (article.get("title") or "") + "\n" + (article.get("summary") or "") + "\n" + (article.get("body") or "")
-    warnings, notes = [], []
-    w_seen, n_seen = set(), set()
+    errors, other_warnings, notes = [], [], []
+    verified_claims, unverified_claims = [], []
+    e_seen, w_seen, n_seen = set(), set(), set()
+
+    def err(msg):
+        if msg not in e_seen:
+            e_seen.add(msg)
+            errors.append(msg)
 
     def warn(msg):
         if msg not in w_seen:
             w_seen.add(msg)
-            warnings.append(msg)
+            other_warnings.append(msg)
 
     def note(msg):
         if msg not in n_seen:
             n_seen.add(msg)
             notes.append(msg)
 
-    for m in NUM_UNIT_RE.finditer(text):
-        num, unit = m.group(1), m.group(2)
-        if _num_canon(num) in allowed:
+    # 1) 数字 + 单位声明
+    for claim in factlib.iter_numeric_claims(text):
+        sentence = factlib.sentence_around(text, claim["start"], claim["end"])
+        local = _clause_around(text, claim["start"], claim["end"])
+        unit = claim["unit"]
+        if unit == "元":
+            # 1a 电费/换算推导 → notes（非商品事实）
+            if any(w in sentence for w in FEE_CONTEXT):
+                note(f"正文出现推导数值「{claim['match']}」（电费/换算类假设计算，非商品事实，请人工复核）")
+                continue
+            # 1b 优惠/折扣金额 → notes
+            if any(w in sentence for w in DISCOUNT_CONTEXT):
+                note(f"正文出现优惠/折扣类金额「{claim['match']}」（不作为商品售价事实）")
+                continue
+            # 1c 用户预算/问题语境 → 不当作商品事实
+            if any(w in sentence for w in BUDGET_CONTEXT) and not any(w in local for w in ("售价", "到手价", "官方价", "定价")):
+                note(f"正文出现预算语境金额「{claim['match']}」（预算/问题语境不作为商品事实）")
+                continue
+            # 1d 售价声明：必须匹配已核验售价事实
+            price_facts = [f for f in facts if f.get("key") in ("售价", "价格") or "售价" in f.get("key", "")]
+            hits = factlib.match_claim_to_facts(claim, price_facts)
+            if hits:
+                f = hits[0]
+                verified_claims.append({
+                    "match": claim["match"], "claim_type": "售价", "model": f["model"],
+                    "key": f["key"], "value": f["value"], "unit": f["unit"],
+                    "test_conditions": f["test_conditions"], "source": f["source"],
+                    "evidence_quote": f["evidence_quote"], "source_url": f["source_url"],
+                    "param_id": f["param_id"], "sentence": sentence,
+                })
+            else:
+                vals = "、".join(sorted({str(f.get("value") or "") + str(f.get("unit") or "") for f in price_facts})) or "无已核验售价"
+                msg = (f"无法核验「{claim['match']}」：与已核验知识库售价不符（已核验售价：{vals}）；"
+                       f"用户问题中的预算数字不能作为商品事实")
+                err(msg)
+                unverified_claims.append({"match": claim["match"], "type": "price", "reason": msg, "sentence": sentence})
             continue
-        if unit.lower() in NOTE_UNITS:
-            note(f"正文出现推导数值「{num}{unit}」（非知识库原文，如电费/换算等假设计算请复核）")
+
+        # 1d1 使用时长（如「每晚 8 小时」）在电费估算语境中是假设参数，不是商品事实
+        if unit == "小时" and re.search(r"电费|电价|度电|每晚|一晚|每天|估算|假设|按|折算|计算", sentence):
+            note(f"「{claim['match']}」为电费估算的使用时长假设，非商品事实参数")
+            continue
+
+        # 1d2 「N档」在测试条件语境（如「噪声26dB（1档）」）是条件描述，不是独立商品参数声明
+        if unit == "档":
+            is_cond_ctx = re.search(r"dB|分贝|噪声|噪音|声压|运行|使用|模式|睡眠|夜间|测试|实测|条件|开", local) is not None
+            is_fact_ctx = re.search(r"共|总共|总计|总计|合计|档位|档数|可调|可选|风速档|风力", local) is not None
+            if is_cond_ctx and not is_fact_ctx:
+                note(f"「{claim['match']}」为测试条件/使用档位描述，不作为独立商品参数声明")
+                continue
+
+        # 1e 其他单位 → 按物理量族匹配已核验事实
+        hints = factlib.key_hint_from_context(local)
+        if not hints:
+            hints = _FAMILY_DEFAULT_KEYS.get(claim.get("family"), ())
+        cond_hint = factlib.extract_condition_hint(local)
+        claim_m = dict(claim)
+        claim_m["hint_keys"] = hints
+        claim_m["condition"] = cond_hint
+        fam = claim.get("family")
+        cand = factlib.match_claim_to_facts(claim, facts)
+        if hints:
+            cand = [f for f in cand if factlib.fact_key_matches_hint(f.get("key", ""), hints)]
+        if cond_hint:
+            cand_cond = [f for f in cand if factlib.condition_matches(cond_hint, f.get("test_conditions", ""))]
         else:
-            warn(f"正文出现「{num}{unit}」，知识库与选中问题中均无此数据，请核对是否编造")
+            cand_cond = cand
+        if cand_cond:
+            f = cand_cond[0]
+            verified_claims.append({
+                "match": claim["match"], "claim_type": "参数", "model": f["model"],
+                "key": f["key"], "value": f["value"], "unit": f["unit"],
+                "test_conditions": f["test_conditions"], "conditions_matched": cond_hint,
+                "source": f["source"], "evidence_quote": f["evidence_quote"],
+                "source_url": f["source_url"], "param_id": f["param_id"], "sentence": sentence,
+            })
+        else:
+            same_family = [f for f in facts if any(n.get("family") == fam for n in (f.get("numbers") or []))]
+            if same_family:
+                vals = "、".join(sorted({f"{f['value']}{(' ' + f['unit']) if f['unit'] else ''}"
+                                         + (f"（{f['test_conditions']}）" if f.get("test_conditions") else "")
+                                         for f in same_family[:6]}))
+                reason = f"与已核验参数不符（同单位已核验值：{vals}）"
+            else:
+                reason = "已核验知识库中无对应参数依据（未核验的参数不能作为商品事实）"
+            if cand and cond_hint:
+                reason = f"测试条件不匹配（文中条件：{cond_hint}）"
+            msg = f"无法核验「{claim['match']}」：{reason}"
+            err(msg)
+            unverified_claims.append({"match": claim["match"], "type": "param", "reason": msg, "sentence": sentence})
 
+    # 2) 功能 / 资质类宣称（否定句不算宣称）
+    feature_verified = []
     for claim in FEATURE_CLAIMS:
-        if _claim_asserted(text, claim) and not _contains_ci(kb, claim):
-            warn(f"文中提到「{claim}」，但知识库中无对应依据，请核实或删除")
+        if not _claim_asserted(text, claim):
+            continue
+        supported, kb_negative, fact = _feature_support(claim, facts)
+        if supported and fact is not None:
+            feature_verified.append({
+                "claim": claim, "model": fact["model"], "key": fact["key"], "value": fact["value"],
+                "unit": fact["unit"], "test_conditions": fact["test_conditions"],
+                "source": fact["source"], "evidence_quote": fact["evidence_quote"], "param_id": fact["param_id"],
+            })
+        elif kb_negative and fact is not None:
+            msg = f"与已核验知识库矛盾：知识库标注「{fact['key']}={fact['value']}」，文中却正面宣称「{claim}」"
+            err(msg)
+            unverified_claims.append({"match": claim, "type": "feature", "reason": msg})
+        else:
+            msg = f"文中宣称「{claim}」，但已核验知识库无对应依据（未核验/未提供该功能或资质）"
+            err(msg)
+            unverified_claims.append({"match": claim, "type": "feature", "reason": msg})
 
+    # 3) 亲历 / 证言 / 内部术语 / 链接（非事实类提醒）
     for claim in EXPERIENCE_CLAIMS:
         if _contains_ci(text, claim) and _claim_asserted(text, claim):
-            warn(f"文中出现「{claim}」等亲历式表述，但文章基于知识库参数而非真实体验，请改为客观或建议式表述")
+            warn(f"文中出现「{claim}」等亲历式表述，但文章基于已核验参数而非真实体验，请改为客观或建议式表述")
             break
-
     for m_test in TESTIMONIAL_RE.finditer(text):
         tail = text[m_test.start(): m_test.start() + 40]
         pre = text[max(0, m_test.start() - 12): m_test.start()]
@@ -480,50 +770,131 @@ def validate_article(product: Product, article: dict, questions) -> dict:
             continue
         warn(f"文中出现他人评价/证言式表述「{m_test.group(0)}」，属虚构体验，请改为客观描述或删除")
         break
-
     for term in INTERNAL_TERMS:
         if term in text:
             warn(f"正文出现内部术语「{term}」，读者看不懂，请改为「官方参数未标注 / 详情页显示」等对外表达")
             break
-
-    allowed_urls = {e.url.strip() for e in product.evidence if e.url and e.url.strip()}
-    allowed_urls |= {x.source_url.strip() for x in product.params if x.source_url and x.source_url.strip()}
+    allowed_urls = {e.url.strip() for e in getattr(product, "evidence", []) or [] if e.url and e.url.strip()}
+    allowed_urls |= {x.source_url.strip() for x in (getattr(product, "params", []) or [])
+                     if getattr(x, "source_url", "") and x.source_url.strip()}
     for url in re.findall(r"https?://[^\s，。、；;）)」】'\"<>]+", text):
         if not any(url == a or url.startswith(a) or a.startswith(url) for a in allowed_urls):
             warn(f"正文出现链接「{url[:90]}」，知识库未提供该链接，请核对来源或删除")
             break
 
-    facts, bad = [], 0
+    # 4) facts_used 逐条绑定已核验参数与证据
+    facts_used_out, bad_facts = [], 0
     for f in article.get("facts_used") or []:
-        key, val = f.get("key") or "", f.get("value") or ""
-        nums = re.findall(r"\d+(?:\.\d+)?", val)
-        if nums:
-            ok = all(_num_canon(n) in kb_nums for n in nums)
+        key, val = str(f.get("key") or "").strip(), str(f.get("value") or "").strip()
+        matched_fact = None
+        for fact in facts:
+            fk = str(fact.get("key") or "")
+            if key and not (key == fk or key in fk or fk in key):
+                continue
+            # 数值比对：从 val 提取数值/单位（如 "199 元" / "26.6 dB" / "12档"）
+            val_sig = factlib.value_signature(val, "")
+            fact_sig = factlib.value_signature(fact.get("value", ""), fact.get("unit", ""))
+            if val and (val_sig == fact_sig or _norm_text(val) == _norm_text(fact.get("value", ""))):
+                matched_fact = fact
+                break
+            if not val:
+                matched_fact = fact
+                break
+        if matched_fact:
+            facts_used_out.append({
+                "key": key or matched_fact["key"], "value": val or matched_fact["value"],
+                "verified": True, "param_id": matched_fact["param_id"], "model": matched_fact["model"],
+                "key_kb": matched_fact["key"], "value_kb": matched_fact["value"],
+                "unit": matched_fact["unit"], "test_conditions": matched_fact["test_conditions"],
+                "source": matched_fact["source"], "evidence_quote": matched_fact["evidence_quote"],
+                "source_url": matched_fact["source_url"],
+            })
         else:
-            ok = bool(key) and _contains_ci(kb, key)
-        if not ok:
-            bad += 1
-            warn(f"事实清单「{key} {val}」未在知识库匹配到依据，请核对")
-        facts.append({"key": key, "value": val, "verified": ok})
+            bad_facts += 1
+            msg = f"事实清单「{key} {val}」无法在已核验知识库找到对应参数与证据"
+            err(msg)
+            facts_used_out.append({"key": key, "value": val, "verified": False})
+            unverified_claims.append({"match": f"{key} {val}", "type": "facts_used", "reason": msg})
 
     covered_ids = match_covered(article.get("covered_questions"), questions)
-    return {"warnings": warnings, "notes": notes, "facts_used": facts, "covered_question_ids": covered_ids}
+    all_warnings = errors + [w for w in other_warnings if w not in e_seen]
+    now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+    return {
+        "passed": len(errors) == 0,
+        "model": model,
+        "errors": errors,
+        "other_warnings": other_warnings,
+        "warnings": all_warnings,
+        "notes": notes,
+        "facts_used": facts_used_out,
+        "verified_claims": verified_claims,
+        "feature_claims_verified": feature_verified,
+        "unverified_claims": unverified_claims,
+        "covered_question_ids": covered_ids,
+        "verified_fact_count": len(facts),
+        "summary": (f"已核验声明 {len(verified_claims) + len(feature_verified)} 条 · "
+                    f"阻断风险 {len(errors)} 条 · 其他提醒 {len(other_warnings)} 条 · 换算/推导 {len(notes)} 条"),
+        "checked_at": now_iso,
+    }
+
+
+def compliance_scan(product, raw: dict, check: dict, questions) -> dict:
+    """合规与 GEO 覆盖检查（供内容生产子Agent 与文章改稿重检共用）。"""
+    AD_LAW_PHRASES = [
+        "最好", "最强", "最佳", "最优", "最便宜", "最低价", "最静音", "最省电", "最耐用", "最安全",
+        "第一品牌", "销量第一", "全网第一", "排名第一", "行业第一", "绝对", "顶级", "唯一", "国家级",
+        "100%", "百分百", "史上最强", "全网最低", "王牌", "至尊", "永久", "零风险",
+    ]
+    PLATFORM_RISK_PHRASES = [
+        "加微信", "加V", "加v", "扫码", "私信我", "私聊", "站外链接", "点击链接", "评论区链接",
+        "内部券", "返现", "限时秒杀", "限时抢购", "代购", "刷单", "好评返现",
+    ]
+    text = "\n".join([raw.get("title", ""), raw.get("summary", ""), raw.get("body", "")])
+    issues = []
+    ad_hits = [p for p in AD_LAW_PHRASES if p in text]
+    if ad_hits:
+        issues.append({"level": "warn", "item": "广告法极限词",
+                       "detail": "命中绝对化/违禁表述：" + "、".join(ad_hits[:8]) + "；建议改为客观表述"})
+    plat_hits = [p for p in PLATFORM_RISK_PHRASES if p.lower() in text.lower()]
+    if plat_hits:
+        issues.append({"level": "warn", "item": "平台引流/敏感词",
+                       "detail": "命中：" + "、".join(plat_hits[:8]) + "；请确认是否符合目标平台规则"})
+    brand, model = (product.brand or "").strip(), (product.model or "").strip()
+    title, body = raw.get("title", ""), raw.get("body", "")
+    brand_in_title = bool((brand and brand in title) or (model and model in title))
+    brand_in_body = bool((brand and brand in body) or (model and model in body))
+    targets = questions or []
+    covered_ids = check.get("covered_question_ids") or []
+    cov_ratio = (len(covered_ids) / len(targets)) if targets else 0
+    if not brand_in_title:
+        issues.append({"level": "info", "item": "GEO 标题",
+                       "detail": "标题未出现品牌/型号，建议补上（如 品牌+型号）便于 AI 引擎识别与引用"})
+    if not brand_in_body:
+        issues.append({"level": "info", "item": "GEO 正文",
+                       "detail": "正文未出现品牌/型号，建议至少在开头或结论补充一次"})
+    if cov_ratio < 0.5:
+        issues.append({"level": "warn", "item": "GEO 问题覆盖",
+                       "detail": f"仅覆盖 {len(covered_ids)}/{len(targets)} 个目标用户问题（<50%），建议补充回应"})
+    geo = {
+        "brand_in_title": brand_in_title, "brand_in_body": brand_in_body,
+        "covered": len(covered_ids), "targets": len(targets),
+        "coverage_pct": round(cov_ratio * 100),
+        "facts_used": len(check.get("facts_used") or []),
+    }
+    return {
+        "issues": issues, "ad_law_hits": ad_hits, "platform_hits": plat_hits,
+        "geo": geo, "passed": not any(i["level"] == "warn" for i in issues),
+        "scanned_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+    }
 
 
 def _now() -> datetime:
-    return datetime.utcnow()
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _count_words(body: str) -> int:
     return len(re.sub(r"\s+", "", body or ""))
 
-
-def _log(db, job, msg: str):
-    job.log = (job.log or "") + f"[{_now().strftime('%H:%M:%S')}] {msg}\n"
-    db.commit()
-
-
-# ---------------------------------------------------------------- 任务执行
 
 def _resolve_persona(options: dict) -> dict:
     """返回 {key, label, desc, traits, care, base_key}。"""
@@ -550,150 +921,3 @@ def run_content_job(job_id: int):
     """兼容入口：委托主 Agent（orchestrator）编排多子 Agent 流水线并提交人工审核。"""
     from . import orchestrator
     orchestrator.run_content_job(job_id)
-
-
-def _legacy_run_content_job(job_id: int):
-    """旧版单 Agent 生成入口（已由 orchestrator 取代，保留仅作参考）。"""
-    db = SessionLocal()
-    job = db.get(CollectionJob, job_id)
-    if not job:
-        db.close()
-        return
-    try:
-        job.status = "running"
-        db.commit()
-        try:
-            options = json.loads(job.input_value or "{}")
-        except Exception:
-            options = {}
-        product = db.get(Product, job.product_id) if job.product_id else None
-        if not product:
-            raise RuntimeError("商品不存在，无法生成内容")
-        if not any((x.category or "") != "基础信息" for x in product.params):
-            raise RuntimeError("商品知识库只有基础信息，请先补充技术参数/功能等参数再生成文章")
-
-        # 1) 人群
-        persona = _resolve_persona(options)
-        _log(db, job, f"目标人群：{persona['label']}（{persona['desc'][:60]}）")
-
-        # 2) 平台：未指定 → Agent 按人群自动匹配
-        rec = recommend_platforms(
-            "custom" if persona["key"] == "custom" else persona["key"],
-            custom_text=(options.get("custom_persona") or "") if persona["key"] == "custom" else "",
-        )
-        req_platform = (options.get("platform") or "").strip()
-        platform_auto = True
-        if req_platform and req_platform in PLATFORM_MAP:
-            platform = PLATFORM_MAP[req_platform]
-            platform_auto = False
-            top = rec["top"]
-            extra_reason = f"（Agent 建议：{top['name']}，已按指定平台生成）" if top and top["key"] != req_platform else ""
-            platform_reason = f"手动指定平台{extra_reason}"
-            _log(db, job, f"平台：{platform['name']}（手动指定）")
-        else:
-            top = rec["top"]
-            platform = PLATFORM_MAP[top["key"]]
-            platform_reason = top["reason"]
-            _log(db, job, f"Agent 按人群匹配平台 → {platform['name']}（{top['reason']}）")
-
-        # 3) 问题
-        qids = options.get("question_ids") or []
-        all_qs = db.query(UserQuestion).filter(UserQuestion.product_id == product.id).all()
-        selected = []
-        if qids:
-            want = [int(x) for x in qids]
-            by_id = {q.id: q for q in all_qs}
-            selected = [by_id[i] for i in want if i in by_id]
-        if not selected:
-            selected = sorted([q for q in all_qs if q.is_key], key=lambda q: -(q.priority or 0)) or \
-                       sorted(all_qs, key=lambda q: -(q.priority or 0))[:5]
-        if not selected:
-            raise RuntimeError("该商品还没有用户问题，请先在商品详情页「AI 挖掘问题」或手动添加问题，再生成文章")
-        _log(db, job, f"纳入用户问题 {len(selected)} 个：" + " / ".join(q.question[:22] for q in selected[:3]) + ("…" if len(selected) > 3 else ""))
-
-        # 4) 生成
-        persona_block = _norm_persona_block(persona["label"], persona["desc"], persona["traits"], persona["care"])
-        extra = (options.get("extra") or "").strip()
-        raw, source = None, "llm"
-        if llm.llm_configured():
-            model = os.getenv("LLM_MODEL") or "deepseek-chat"
-            try:
-                _log(db, job, f"调用 LLM 生成「{platform['name']}」风格文章（模型 {model}，按平台结构：{platform['length']}）…")
-                raw = llm_write(product, persona_block, platform, selected, extra)
-                _log(db, job, f"LLM 返回文章《{raw['title']}》，进入事实核对")
-                if raw.get("replaced_internal"):
-                    _log(db, job, "已将正文中的内部用语「知识库」自动替换为「官方资料」")
-            except Exception as e:
-                _log(db, job, f"LLM 生成失败，回退规则模板：{e}")
-                raw = None
-        else:
-            _log(db, job, "未配置 LLM_API_KEY，使用规则模板生成")
-        if not raw:
-            raw = rule_write(product, PERSONA_MAP.get(persona["base_key"], PERSONAS[0]), platform, selected)
-            source = "rule"
-
-        # 5) 事实核对
-        check = validate_article(product, raw, selected)
-        warnings, notes = check["warnings"], check["notes"]
-        if warnings:
-            _log(db, job, f"事实核对：发现 {len(warnings)} 条编造风险提醒（已标黄，发布前请人工确认）")
-            for w in warnings[:6]:
-                _log(db, job, f"  · {w}")
-        else:
-            _log(db, job, "事实核对通过：未发现编造的参数、功能或虚构体验")
-        if notes:
-            _log(db, job, f"另有 {len(notes)} 条推导数值（电费/单位换算等假设计算），可人工复核")
-
-        # 6) 入库
-        meta = {
-            "options": {
-                "persona": options.get("persona", "general"),
-                "custom_persona": options.get("custom_persona", ""),
-                "platform": options.get("platform", ""),
-                "question_ids": [q.id for q in selected],
-                "extra": extra,
-            },
-            "persona_reason": f"{persona['label']}：{persona['desc']}",
-            "platform_reason": platform_reason,
-            "platform_auto": platform_auto,
-            "target_questions": [
-                {"id": q.id, "intent": q.intent, "question": q.question} for q in selected
-            ],
-            "covered_question_ids": check["covered_question_ids"],
-            "facts_used": check["facts_used"],
-            "warnings": warnings,
-            "notes": notes,
-            "cover_text": raw.get("cover_text", ""),
-            "self_check": raw.get("self_check", ""),
-            "model": (os.getenv("LLM_MODEL") or "") if source == "llm" else "rule",
-        }
-        article = ContentArticle(
-            product_id=product.id, persona=persona["key"], persona_label=persona["label"],
-            platform=platform["key"], platform_label=platform["name"],
-            title=raw["title"], body=raw["body"],
-            tags_json=json.dumps(raw.get("tags") or [], ensure_ascii=False),
-            summary=raw.get("summary", ""),
-            meta_json=json.dumps(meta, ensure_ascii=False),
-            word_count=_count_words(raw["body"]),
-            source=source, status="draft",
-        )
-        db.add(article)
-        db.commit()
-        db.refresh(article)
-
-        job = db.get(CollectionJob, job_id)
-        job.status = "success"
-        job.finished_at = _now()
-        _log(db, job, f"完成：文章 #{article.id}《{article.title}》｜{platform['name']} · {persona['label']}｜"
-                      f"正文 {article.word_count} 字｜覆盖问题 {len(check['covered_question_ids'])}/{len(selected)}｜"
-                      f"提醒 {len(warnings)} 条" + (f" · 换算 {len(notes)} 条" if notes else ""))
-    except Exception as e:
-        db.rollback()
-        job = db.get(CollectionJob, job_id)
-        if job:
-            job.status = "failed"
-            job.finished_at = _now()
-            job.log = (job.log or "") + f"[{_now().strftime('%H:%M:%S')}] 失败：{e}\n"
-            db.commit()
-    finally:
-        db.close()

@@ -15,7 +15,8 @@ from urllib.parse import urlparse
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import schemas, templates
@@ -23,11 +24,15 @@ from .agent import (
     ai_analyzer,
     content_writer,
     cover_maker,
+    effect_monitor,
+    factlib,
+    geo_strategy,
     orchestrator,
     pipeline,
     publish_orchestrator,
     question_miner,
     skills,
+    snapshots,
 )
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
@@ -37,14 +42,17 @@ from .models import (
     ContentArticle,
     ContentPublication,
     ContentReview,
+    DataGapTask,
+    IndexMonitorRecord,
     Product,
     ProductEvidence,
     ProductParam,
+    ProductParamVersion,
     UserQuestion,
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.6.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.7.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -66,7 +74,13 @@ AUDIT_ACTIONS = {
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    from .migrate import run_migrations
     Base.metadata.create_all(bind=engine)
+    # v0.7：幂等迁移（旧表加列/回填，保留历史业务数据；兼容 PostgreSQL / SQLite）
+    try:
+        run_migrations(engine)
+    except Exception as e:  # 迁移失败不静默：记录并抛出，避免带病启动
+        raise RuntimeError(f"数据库迁移失败：{e}") from e
     os.makedirs(pipeline.UPLOADS_DIR, exist_ok=True)
     # 模块四升级：新流程「生成即待人工审核」，旧版遗留 draft 统一迁移进待审核队列
     with SessionLocal() as s:
@@ -102,8 +116,11 @@ def info():
         "version": APP_VERSION,
         "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
                       "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",
-                      "/api/content/review-queue", "/api/content/skills",
-                      "/api/publish/tasks", "/api/publish/summary", "/api/stats"],
+                      "/api/content/review-queue", "/api/content/skills", "/api/content/recommend",
+                      "/api/publish/tasks", "/api/publish/summary", "/api/stats",
+                      "/api/effect/overview", "/api/effect/monitor",
+                      "/api/products/{id}/content-strategy", "/api/products/{id}/gap-tasks",
+                      "/api/products/{id}/conflicts", "/api/params/{id}/versions"],
     }
 
 
@@ -124,11 +141,26 @@ def _iso(dt):
     return dt.isoformat() if dt else None
 
 
+def _maybe_json(s):
+    try:
+        return json.loads(s) if s else s
+    except Exception:
+        return s or ""
+
+
 def param_dict(p: ProductParam) -> dict:
+    status = p.verify_status or ("verified" if p.verified else "pending")
     return {
         "id": p.id, "product_id": p.product_id, "category": p.category, "key": p.key,
-        "value": p.value, "unit": p.unit, "source": p.source, "source_url": p.source_url,
-        "test_conditions": p.test_conditions, "verified": bool(p.verified),
+        "value": p.value, "unit": p.unit, "raw_unit": p.raw_unit or "",
+        "source": p.source, "source_url": p.source_url,
+        "evidence_quote": p.evidence_quote or "",
+        "test_conditions": p.test_conditions,
+        "verified": bool(p.verified), "verify_status": status,
+        "conflict_flag": bool(p.conflict_flag),
+        "conflict_detail": _maybe_json(p.conflict_detail) if p.conflict_detail else "",
+        "extract_method": p.extract_method or "manual",
+        "version": int(p.version or 1),
         "created_at": _iso(p.created_at), "updated_at": _iso(p.updated_at),
     }
 
@@ -149,6 +181,8 @@ def product_brief(p: Product) -> dict:
         "status": p.status,
         "param_count": len(params),
         "verified_count": sum(1 for x in params if x.verified),
+        "pending_count": sum(1 for x in params if not x.verified and not x.conflict_flag),
+        "conflict_count": sum(1 for x in params if x.conflict_flag),
         "completeness": templates.completeness(keys),
         "created_at": _iso(p.created_at), "updated_at": _iso(p.updated_at),
     }
@@ -213,24 +247,231 @@ def _get_product_or_404(db: Session, pid: int) -> Product:
     return p
 
 
+BASIC_FIELD_BY_KEY = {v[1]: k for k, v in BASIC_FIELD_MAP.items()}
+BASIC_FIELD_BY_KEY.update({"价格": "price"})
+
+
+def _write_param_version(db: Session, prm: ProductParam, change_type: str,
+                         changed_by: str = "", change_note: str = ""):
+    db.add(ProductParamVersion(
+        product_id=prm.product_id, param_id=prm.id, version=prm.version or 1,
+        category=prm.category, key=prm.key, value=prm.value, unit=prm.unit or "",
+        raw_unit=prm.raw_unit or "", source=prm.source or "", source_url=prm.source_url or "",
+        test_conditions=prm.test_conditions or "", evidence_quote=prm.evidence_quote or "",
+        verify_status=prm.verify_status or "pending", conflict_flag=bool(prm.conflict_flag),
+        change_type=change_type, changed_by=changed_by, change_note=change_note,
+    ))
+
+
+def _conflict_sig(p: ProductParam):
+    return (p.category, p.key, factlib.normalize_condition(p.test_conditions or ""))
+
+
+def _mark_param_conflict(db: Session, prm: ProductParam, detail: str, note: str):
+    if prm.conflict_flag and prm.verify_status == "conflict" and not prm.verified:
+        prm.conflict_detail = detail
+        return False
+    prm.conflict_flag = True
+    prm.verify_status = "conflict"
+    prm.verified = False
+    prm.conflict_detail = detail
+    prm.version = (prm.version or 1) + 1
+    _write_param_version(db, prm, "update", "conflict_detector", note)
+    return True
+
+
+def _mark_conflicts_for_param_db(db: Session, product: Product, prm: ProductParam) -> int:
+    """同（类别+参数名+测试条件）不同值 → 新参数与已有冲突参数都标记为待人工核验。"""
+    if prm.id is None:
+        db.flush()
+    siblings = (db.query(ProductParam)
+                .filter(ProductParam.product_id == product.id,
+                        ProductParam.category == prm.category,
+                        ProductParam.key == prm.key,
+                        ProductParam.id != prm.id).all())
+    conflicts = 0
+    sig = _conflict_sig(prm)
+    for ep in siblings:
+        if _conflict_sig(ep) != sig:
+            continue
+        if factlib.values_equal(ep.value, ep.unit, prm.value, prm.unit):
+            continue
+        detail = json.dumps({
+            "reason": "同参数同测试条件出现不同数值，待人工核验",
+            "candidates": [
+                {"source": "existing", "param_id": ep.id, "value": ep.value, "unit": ep.unit,
+                 "test_conditions": ep.test_conditions, "source_label": ep.source},
+                {"source": "new", "param_id": prm.id, "value": prm.value, "unit": prm.unit,
+                 "test_conditions": prm.test_conditions, "source_label": prm.source},
+            ],
+        }, ensure_ascii=False)
+        _mark_param_conflict(db, ep, detail, "检测到同条件不同值的数据冲突，标记待人工核验")
+        if not prm.conflict_flag:
+            prm.conflict_flag = True
+            prm.verify_status = "conflict"
+            prm.verified = False
+        prm.conflict_detail = detail
+        conflicts += 1
+    return conflicts
+
+
+def detect_conflicts_for_product_db(db: Session, product: Product) -> list:
+    """全量数据冲突检测：返回冲突组列表，并把冲突参数标为 conflict（待人工核验）。"""
+    params = db.query(ProductParam).filter(ProductParam.product_id == product.id).all()
+    groups = {}
+    for p in params:
+        groups.setdefault(_conflict_sig(p), []).append(p)
+    conflicts = []
+    for sig, items in groups.items():
+        sigs = {factlib.value_signature(x.value, x.unit) for x in items}
+        if len(sigs) <= 1:
+            continue
+        detail = json.dumps({
+            "reason": "同参数同测试条件出现多个不同数值，待人工核验",
+            "candidates": [
+                {"param_id": x.id, "value": x.value, "unit": x.unit, "raw_unit": x.raw_unit,
+                 "source": x.source, "evidence_quote": x.evidence_quote,
+                 "extract_method": x.extract_method} for x in items
+            ],
+        }, ensure_ascii=False)
+        for x in items:
+            _mark_param_conflict(db, x, detail, "全量冲突检测：同条件存在不同数值")
+        conflicts.append({
+            "category": sig[0], "key": sig[1], "test_conditions": items[0].test_conditions or "",
+            "candidates": [
+                {"param_id": x.id, "value": x.value, "unit": x.unit, "raw_unit": x.raw_unit,
+                 "source": x.source, "evidence_quote": x.evidence_quote,
+                 "verify_status": x.verify_status, "verified": bool(x.verified)} for x in items
+            ],
+        })
+    return conflicts
+
+
+def _sync_basic_param(db: Session, product: Product, field: str, source_label: str = "人工修改"):
+    """商品基础字段 ↔ 基础信息参数 双向同步（含清空删除、版本记录、核验重置、冲突检测）。"""
+    cat, key = BASIC_FIELD_MAP[field]
+    val = str(getattr(product, field) or "").strip()
+    unit = "元" if field == "price" else ""
+    existing = [x for x in db.query(ProductParam).filter(
+        ProductParam.product_id == product.id, ProductParam.category == cat,
+        ProductParam.key == key).all()]
+    if not val:
+        for x in existing:
+            _write_param_version(db, x, "delete", source_label, f"基础信息「{key}」清空，同步删除参数")
+            db.delete(x)
+        return
+    if existing:
+        x = existing[0]
+        for extra in existing[1:]:
+            _write_param_version(db, extra, "delete", source_label, "基础信息重复项清理")
+            db.delete(extra)
+        if (x.value or "").strip() != val:
+            x.value = val
+            x.unit = unit
+            x.raw_unit = unit
+            x.source = source_label
+            x.evidence_quote = f"{key}：{val}（基础信息同步）"
+            x.extract_method = "manual"
+            x.verified = False
+            x.verify_status = "pending"
+            x.conflict_flag = False
+            x.conflict_detail = ""
+            x.version = (x.version or 1) + 1
+            db.flush()
+            _write_param_version(db, x, "update", source_label, f"基础信息同步：{key} → {val}")
+            _mark_conflicts_for_param_db(db, product, x)
+    else:
+        x = ProductParam(
+            product_id=product.id, category=cat, key=key, value=val, unit=unit,
+            raw_unit=unit, source=source_label, source_url="",
+            test_conditions="", evidence_quote=f"{key}：{val}（基础信息录入）",
+            extract_method="manual", verified=False, verify_status="pending", version=1,
+        )
+        db.add(x)
+        db.flush()
+        _write_param_version(db, x, "create", source_label, "基础信息同步创建")
+
+
 def _upsert_basic_params(db: Session, product: Product, fields, source_label="人工录入"):
-    """把商品基础字段同步为「基础信息」类参数，保证知识库完整。"""
+    """把商品基础字段同步为「基础信息」类参数（包括修改与清空）。"""
     for field in fields:
         if field not in BASIC_FIELD_MAP:
             continue
-        val = (getattr(product, field) or "").strip()
-        if not val:
-            continue
-        cat, key = BASIC_FIELD_MAP[field]
-        existing = next((x for x in product.params if x.category == cat and x.key == key), None)
-        if existing:
-            existing.value = val
-        else:
-            db.add(ProductParam(
-                product_id=product.id, category=cat, key=key, value=val,
-                unit="元" if field == "price" else "", source=source_label,
-                test_conditions="", verified=False,
-            ))
+        _sync_basic_param(db, product, field, source_label)
+    db.flush()
+
+
+def _load_article_questions(db: Session, article: ContentArticle) -> list:
+    meta = _j(article.meta_json, {})
+    ids = [int(q.get("id")) for q in (meta.get("target_questions") or []) if str(q.get("id") or "").isdigit()]
+    if ids:
+        rows = db.query(UserQuestion).filter(UserQuestion.id.in_(ids)).all()
+        if rows:
+            return rows
+    return db.query(UserQuestion).filter(UserQuestion.product_id == article.product_id).limit(20).all()
+
+
+def _recompute_article_checks(db: Session, article: ContentArticle, facts_used=None):
+    """按当前已核验知识库重新执行 结构化事实核验 + 合规审核，并同步 meta / 专用列。"""
+    product = db.get(Product, article.product_id)
+    if not product:
+        return {}, {}
+    meta = _j(article.meta_json, {})
+    questions = _load_article_questions(db, article)
+    raw = {
+        "title": article.title or "", "summary": article.summary or "",
+        "body": article.body or "", "tags": _j(article.tags_json, []),
+        "facts_used": facts_used if facts_used is not None else (meta.get("facts_used") or []),
+    }
+    check = content_writer.validate_article(product, raw, questions)
+    comp = content_writer.compliance_scan(product, raw, check, questions)
+    article.fact_check_json = json.dumps(check, ensure_ascii=False)
+    article.compliance_json = json.dumps(comp, ensure_ascii=False)
+    meta.update({
+        "warnings": check["warnings"], "errors": check["errors"], "notes": check["notes"],
+        "facts_used": check["facts_used"], "verified_claims": check["verified_claims"],
+        "unverified_claims": check["unverified_claims"], "fact_check_passed": check["passed"],
+        "compliance": comp, "covered_question_ids": check["covered_question_ids"],
+    })
+    article.meta_json = json.dumps(meta, ensure_ascii=False)
+    return check, comp
+
+
+def _cancel_article_publications(db: Session, article_id: int, statuses, note: str, now):
+    pubs = (db.query(ContentPublication)
+            .filter(ContentPublication.article_id == article_id,
+                    ContentPublication.status.in_(list(statuses))).all())
+    for pub in pubs:
+        pub.status = "canceled"
+        pub.result_note = note
+        pub.finished_at = now
+        pm = _j(pub.meta_json, {})
+        be = pm.get("browser_execution") if isinstance(pm.get("browser_execution"), dict) else {}
+        be.update({"status": "canceled", "finished_at": _iso(now), "note": note})
+        pm["browser_execution"] = be
+        pub.meta_json = json.dumps(pm, ensure_ascii=False)
+    return len(pubs)
+
+
+def _invalidate_after_product_change(db: Session, product: Product, reason: str):
+    """商品基础信息/参数数据变化 → 旧发布任务失效；已通过审核的文章退回待人工审核并重新核验。"""
+    now = utcnow()
+    arts = db.query(ContentArticle).filter(ContentArticle.product_id == product.id).all()
+    for a in arts:
+        _cancel_article_publications(db, a.id, ("queued", "draft_saved"),
+                                     f"商品数据变更（{reason}），旧发布任务失效", now)
+        if a.status == "approved":
+            a.status = "pending_review"
+            a.approved_version = None
+            meta = _j(a.meta_json, {})
+            meta["review"] = {"status": "pending_review", "submitted_by": "系统",
+                              "submitted_note": f"商品数据变更（{reason}），原审核结果自动失效",
+                              "submitted_at": _iso(now)}
+            a.meta_json = json.dumps(meta, ensure_ascii=False)
+            db.add(ContentReview(article_id=a.id, action="resubmit", reviewer="系统",
+                                 note=f"商品数据变更（{reason}），自动重新核验并进入人工审核", created_at=now))
+        if a.status in ("approved", "pending_review"):
+            _recompute_article_checks(db, a)
 
 
 # ---------------------------------------------------------------- 商品 CRUD
@@ -280,10 +521,15 @@ def update_product(pid: int, body: schemas.ProductUpdate, db: Session = Depends(
             val = val.strip()
             if field == "name" and not val:
                 raise HTTPException(400, "商品名称不能为空")
-            setattr(p, field, val[:200] if field == "name" else val[:120])
-            changed.append(field)
+            new_val = val[:200] if field == "name" else val[:120]
+            if new_val != (getattr(p, field) or ""):
+                setattr(p, field, new_val)
+                changed.append(field)
     if changed:
         _upsert_basic_params(db, p, changed, source_label="人工修改")
+        # 商品基础数据变化 → 已通过内容原审核失效、旧发布任务取消、重新核验
+        if any(f in BASIC_FIELD_MAP for f in changed):
+            _invalidate_after_product_change(db, p, "修改基础信息：" + "、".join(changed))
     db.commit()
     db.refresh(p)
     return product_detail(p)
@@ -307,13 +553,28 @@ def add_param(pid: int, body: schemas.ParamCreate, db: Session = Depends(get_db)
     cat = (body.category or "").strip()
     if cat not in templates.CATEGORIES:
         raise HTTPException(400, f"category 必须是六类之一：{'/'.join(templates.CATEGORIES)}")
+    value = (body.value or "").strip()
+    if not value:
+        raise HTTPException(400, "参数值不能为空")
+    source = (body.source or "").strip()
+    source_url = (body.source_url or "").strip()
+    evidence = (body.evidence_quote or "").strip()
+    if not (source or source_url or evidence):
+        raise HTTPException(400, "每条参数必须可追溯原始证据：source / source_url / evidence_quote 至少填写一项")
+    unit_raw = (body.unit or "").strip()
+    raw_unit = (body.raw_unit or unit_raw).strip()
+    unit = factlib.normalize_unit(unit_raw) or unit_raw
     prm = ProductParam(
-        product_id=p.id, category=cat, key=key[:128], value=(body.value or "").strip(),
-        unit=(body.unit or "").strip()[:32], source=(body.source or "").strip(),
-        source_url=(body.source_url or "").strip()[:1024], test_conditions=(body.test_conditions or "").strip(),
-        verified=False,
+        product_id=p.id, category=cat, key=key[:128], value=value,
+        unit=unit[:32], raw_unit=raw_unit[:32], source=source,
+        source_url=source_url[:1024], test_conditions=(body.test_conditions or "").strip(),
+        evidence_quote=evidence, extract_method="manual",
+        verified=False, verify_status="pending", conflict_flag=False, conflict_detail="", version=1,
     )
     db.add(prm)
+    db.flush()
+    n_conf = _mark_conflicts_for_param_db(db, p, prm)
+    _write_param_version(db, prm, "create", "manual", "人工添加参数" + (f"（检测到 {n_conf} 处冲突）" if n_conf else ""))
     db.commit()
     db.refresh(prm)
     return param_dict(prm)
@@ -324,17 +585,74 @@ def update_param(param_id: int, body: schemas.ParamUpdate, db: Session = Depends
     prm = db.get(ProductParam, param_id)
     if not prm:
         raise HTTPException(404, "参数不存在")
-    for field in ("category", "key", "value", "unit", "source", "source_url", "test_conditions"):
-        val = getattr(body, field)
-        if val is not None:
-            val = val.strip()
-            if field == "key" and not val:
-                raise HTTPException(400, "参数名不能为空")
-            if field == "category" and val not in templates.CATEGORIES:
-                raise HTTPException(400, "category 非法")
-            setattr(prm, field, val[:128] if field == "key" else val)
+    product = db.get(Product, prm.product_id)
+    changed_fields = []
+
+    def _apply(field, val):
+        if val is None:
+            return
+        val = val.strip()
+        if field == "key" and not val:
+            raise HTTPException(400, "参数名不能为空")
+        if field == "category" and val not in templates.CATEGORIES:
+            raise HTTPException(400, "category 非法")
+        if field == "value" and not val:
+            raise HTTPException(400, "参数值不能为空（清空基础信息请修改商品基础信息字段）")
+        cur = getattr(prm, field) or ""
+        nv = val[:128] if field == "key" else (val[:32] if field in ("unit", "raw_unit") else val)
+        if nv != cur:
+            setattr(prm, field, nv)
+            changed_fields.append(field)
+
+    for field in ("category", "key", "value", "unit", "raw_unit", "source", "source_url",
+                  "test_conditions", "evidence_quote"):
+        _apply(field, getattr(body, field))
+    if "unit" in changed_fields and body.raw_unit is None and not (prm.raw_unit or "").strip():
+        prm.raw_unit = body.unit.strip()
+    if "unit" in changed_fields and "raw_unit" not in changed_fields and body.raw_unit is None:
+        # 单位改了且未显式给原始单位：同步为原始写法
+        prm.raw_unit = (body.unit or "").strip()[:32]
+    if "unit" in changed_fields:
+        prm.unit = (factlib.normalize_unit(prm.unit or "") or (prm.unit or ""))[:32]
+
+    data_changed = bool(changed_fields)
+    if data_changed:
+        if not ((prm.source or "").strip() or (prm.source_url or "").strip() or (prm.evidence_quote or "").strip()):
+            raise HTTPException(400, "参数必须可追溯原始证据：source / source_url / evidence_quote 至少保留一项")
+        prm.version = (prm.version or 1) + 1
+        prm.verified = False
+        prm.verify_status = "pending"
+        prm.conflict_flag = False
+        prm.conflict_detail = ""
+        prm.extract_method = "manual"
+        db.flush()
+        n_conf = _mark_conflicts_for_param_db(db, product, prm)
+        _write_param_version(db, prm, "update", "manual",
+                             f"人工修改字段：{'、'.join(changed_fields)}（核验状态已重置）"
+                             + (f"；检测到冲突 {n_conf} 处" if n_conf else ""))
+        # 基础信息参数修改 → 反向同步商品字段
+        if prm.category == "基础信息" and prm.key in BASIC_FIELD_BY_KEY:
+            field = BASIC_FIELD_BY_KEY[prm.key]
+            setattr(product, field, prm.value[:200] if field == "name" else prm.value[:120])
+
+    verified_changed = False
     if body.verified is not None:
-        prm.verified = bool(body.verified)
+        want = bool(body.verified)
+        if want != bool(prm.verified) or (want and prm.conflict_flag):
+            verified_changed = True
+            prm.verified = want
+            if want:
+                prm.verify_status = "verified"
+                prm.conflict_flag = False
+                prm.conflict_detail = ""
+            else:
+                prm.verify_status = "conflict" if prm.conflict_flag else "pending"
+            _write_param_version(db, prm, "verify", "manual",
+                                 "人工确认核验通过" if want else "取消人工核验")
+
+    if data_changed or verified_changed:
+        db.flush()
+        _invalidate_after_product_change(db, product, "商品参数变更" if data_changed else "参数核验状态变更")
     db.commit()
     db.refresh(prm)
     return param_dict(prm)
@@ -345,8 +663,59 @@ def delete_param(param_id: int, db: Session = Depends(get_db)):
     prm = db.get(ProductParam, param_id)
     if not prm:
         raise HTTPException(404, "参数不存在")
+    product = db.get(Product, prm.product_id)
+    was_verified = bool(prm.verified)
+    is_basic = prm.category == "基础信息" and prm.key in BASIC_FIELD_BY_KEY
+    _write_param_version(db, prm, "delete", "manual", "人工删除参数")
+    if is_basic:
+        setattr(product, BASIC_FIELD_BY_KEY[prm.key], "")
     db.delete(prm)
+    if was_verified or is_basic:
+        db.flush()
+        _invalidate_after_product_change(db, product, "删除参数" if not is_basic else "清空基础信息")
     db.commit()
+
+
+@app.get("/api/params/{param_id}/versions")
+def list_param_versions(param_id: int, db: Session = Depends(get_db)):
+    rows = (db.query(ProductParamVersion)
+            .filter(ProductParamVersion.param_id == param_id)
+            .order_by(ProductParamVersion.id.desc()).all())
+    return [{
+        "id": r.id, "param_id": r.param_id, "product_id": r.product_id, "version": r.version,
+        "category": r.category, "key": r.key, "value": r.value, "unit": r.unit, "raw_unit": r.raw_unit,
+        "source": r.source, "source_url": r.source_url, "test_conditions": r.test_conditions,
+        "evidence_quote": r.evidence_quote, "verify_status": r.verify_status,
+        "conflict_flag": bool(r.conflict_flag), "change_type": r.change_type,
+        "changed_by": r.changed_by, "change_note": r.change_note,
+        "created_at": _iso(r.created_at),
+    } for r in rows]
+
+
+def _conflict_payload(db: Session, p: Product, conflicts: list, persist: bool = True) -> dict:
+    if persist:
+        db.commit()
+    return {
+        "product_id": p.id, "total": len(conflicts), "conflicts": conflicts,
+        "conflict_params": [param_dict(x) for x in
+                            db.query(ProductParam).filter(ProductParam.product_id == p.id,
+                                                          ProductParam.conflict_flag.is_(True)).all()],
+    }
+
+
+@app.get("/api/products/{pid}/conflicts")
+def list_product_conflicts(pid: int, db: Session = Depends(get_db)):
+    """数据冲突检测：同参数同测试条件存在不同值 → 标记冲突并列出。"""
+    p = _get_product_or_404(db, pid)
+    conflicts = detect_conflicts_for_product_db(db, p)
+    return _conflict_payload(db, p, conflicts)
+
+
+@app.post("/api/products/{pid}/conflicts/detect")
+def detect_product_conflicts(pid: int, db: Session = Depends(get_db)):
+    p = _get_product_or_404(db, pid)
+    conflicts = detect_conflicts_for_product_db(db, p)
+    return _conflict_payload(db, p, conflicts)
 
 
 # ---------------------------------------------------------------- 证据材料
@@ -500,7 +869,9 @@ def _j(s, default):
 def ai_run_dict(r: AiAnalysisRun) -> dict:
     return {
         "id": r.id, "product_id": r.product_id, "engine": r.engine,
-        "question": r.question_text, "answer": r.answer_text,
+        "question": r.question_text, "question_id": r.question_id,
+        "phase": r.phase or "baseline", "test_batch": r.test_batch or "",
+        "answer": r.answer_text,
         "search_enabled": bool(r.search_enabled),
         "recommendations": _j(r.recommendations_json, []),
         "why": _j(r.why_json, []),
@@ -510,6 +881,15 @@ def ai_run_dict(r: AiAnalysisRun) -> dict:
         "our_mentioned": bool(r.our_mentioned),
         "our_comment": r.our_comment or "",
         "missing_info": _j(r.missing_info_json, []),
+        "brand_mentioned": bool(r.brand_mentioned),
+        "model_mentioned": bool(r.model_mentioned),
+        "positive_recommendation": bool(r.positive_recommendation),
+        "negative_mentioned": bool(r.negative_mentioned),
+        "first_recommendation": bool(r.first_recommendation),
+        "official_cited": bool(r.official_cited),
+        "content_cited": bool(r.content_cited),
+        "param_accuracy": r.param_accuracy,
+        "metrics": _j(r.metrics_json, {}),
         "created_at": _iso(r.created_at),
     }
 
@@ -534,6 +914,11 @@ def _parse_citations_text(text: str) -> list:
     return out
 
 
+def _norm_question(s: str) -> str:
+    import re as _re
+    return _re.sub(r"[\s，。？！、,.?!：:；;（）()「」“”\"'\-—…·]", "", str(s or "")).lower()
+
+
 @app.post("/api/ai-analysis/runs", status_code=201)
 def create_ai_run(body: schemas.AiRunCreate, db: Session = Depends(get_db)):
     engine = (body.engine or "").strip()
@@ -545,51 +930,121 @@ def create_ai_run(body: schemas.AiRunCreate, db: Session = Depends(get_db)):
         raise HTTPException(400, "问题和 AI 回答全文不能为空")
     product = db.get(Product, body.product_id) if body.product_id else None
     citations_in = _parse_citations_text(body.citations)
+
+    # 关联问题库问题（显式 question_id 或按问题文本模糊匹配）
+    qid = int(body.question_id) if body.question_id else None
+    qs = db.query(UserQuestion).filter(UserQuestion.product_id == product.id).all() if product else []
+    qids = {q.id for q in qs}
+    if qid and qid not in qids:
+        qid = None
+    if qid is None and qs:
+        nq = _norm_question(question)
+        for q in qs:
+            qn = _norm_question(q.question)
+            if qn and (qn == nq or qn in nq or nq in qn):
+                qid = q.id
+                break
+
+    # 阶段：显式指定，否则按是否已有发布记录自动判定
+    phase = (body.phase or "").strip().lower()
+    if phase not in ("baseline", "post", "adhoc"):
+        phase = "baseline"
+        if product:
+            has_pub = (db.query(ContentPublication)
+                       .join(ContentArticle, ContentPublication.article_id == ContentArticle.id)
+                       .filter(ContentArticle.product_id == product.id,
+                               ContentPublication.status == "published").first())
+            if has_pub:
+                phase = "post"
+
     analysis = ai_analyzer.analyze(engine, question, answer, citations_in, product)
+    citations_clean = analysis.get("citations") or []
+    metrics = analysis.get("metrics") or {}
+    # 我方已发布内容是否被引用
+    content_cited = False
+    if product:
+        pub_urls = [p.url for p in (db.query(ContentPublication)
+                                    .join(ContentArticle, ContentPublication.article_id == ContentArticle.id)
+                                    .filter(ContentArticle.product_id == product.id,
+                                            ContentPublication.status == "published").all())
+                    if p.url and p.url.strip()]
+        content_cited = bool(geo_strategy.run_cited_urls(citations_clean, pub_urls))
+    metrics["content_cited"] = content_cited
+    analysis["metrics"] = metrics
     brands = analysis.get("brands") or sorted({r["brand"] for r in analysis["recommendations"] if r.get("brand")})
     run = AiAnalysisRun(
         product_id=product.id if product else None,
         question_text=question[:2000], engine=engine[:32], search_enabled=True,
+        question_id=qid, phase=phase, test_batch=(body.test_batch or "").strip()[:64],
         answer_text=answer,
         recommendations_json=json.dumps(analysis["recommendations"], ensure_ascii=False),
         why_json=json.dumps(analysis["why"], ensure_ascii=False),
-        citations_json=json.dumps(analysis["citations"], ensure_ascii=False),
+        citations_json=json.dumps(citations_clean, ensure_ascii=False),
         evidence_json=json.dumps(analysis["evidence"], ensure_ascii=False),
         brands_json=json.dumps(brands, ensure_ascii=False),
-        our_mentioned=bool(analysis["our_mentioned"]),
+        our_mentioned=bool(metrics.get("model_mentioned")),
         our_comment=analysis.get("our_comment") or "",
         missing_info_json=json.dumps(analysis["missing_info"], ensure_ascii=False),
         analysis_json=json.dumps(analysis, ensure_ascii=False),
         source="browser",
+        brand_mentioned=bool(metrics.get("brand_mentioned")),
+        model_mentioned=bool(metrics.get("model_mentioned")),
+        positive_recommendation=bool(metrics.get("positive_recommendation")),
+        negative_mentioned=bool(metrics.get("negative_mentioned")),
+        first_recommendation=bool(metrics.get("first_recommendation")),
+        official_cited=bool(metrics.get("official_cited")),
+        content_cited=content_cited,
+        param_accuracy=metrics.get("param_accuracy"),
+        metrics_json=json.dumps(metrics, ensure_ascii=False),
     )
     db.add(run)
+    db.flush()
+    if product:
+        geo_strategy.sync_gap_tasks(db, product.id)
     db.commit()
     db.refresh(run)
     return ai_run_dict(run)
 
 
 @app.get("/api/ai-analysis/runs")
-def list_ai_runs(product_id: str = "", engine: str = "", db: Session = Depends(get_db)):
+def list_ai_runs(product_id: str = "", engine: str = "", phase: str = "", db: Session = Depends(get_db)):
     query = db.query(AiAnalysisRun).order_by(AiAnalysisRun.id.desc())
     if product_id.strip().isdigit():
         query = query.filter(AiAnalysisRun.product_id == int(product_id))
     if engine:
         query = query.filter(AiAnalysisRun.engine == engine)
+    if phase:
+        query = query.filter(AiAnalysisRun.phase == phase)
     return [ai_run_dict(r) for r in query.limit(200).all()]
 
 
 @app.get("/api/ai-analysis/summary")
-def ai_summary(product_id: str = "", db: Session = Depends(get_db)):
+def ai_summary(product_id: str = "", engine: str = "", db: Session = Depends(get_db)):
     query = db.query(AiAnalysisRun)
     if product_id.strip().isdigit():
         query = query.filter(AiAnalysisRun.product_id == int(product_id))
+    if engine:
+        query = query.filter(AiAnalysisRun.engine == engine)
     runs = query.all()
     engines, brand_c, model_c, site_c, missing_c = {}, {}, {}, {}, {}
     mentioned = 0
+    cnt = {k: 0 for k in ("brand_mentioned", "model_mentioned", "positive_recommendation",
+                          "negative_mentioned", "first_recommendation", "official_cited", "content_cited")}
+    pc_total = pc_ok = 0
     for r in runs:
         engines[r.engine] = engines.get(r.engine, 0) + 1
         if r.our_mentioned:
             mentioned += 1
+        m = _j(r.metrics_json, {}) or {}
+        cnt["brand_mentioned"] += 1 if m.get("brand_mentioned", r.brand_mentioned) else 0
+        cnt["model_mentioned"] += 1 if m.get("model_mentioned", r.model_mentioned) else 0
+        cnt["positive_recommendation"] += 1 if m.get("positive_recommendation", r.positive_recommendation) else 0
+        cnt["negative_mentioned"] += 1 if m.get("negative_mentioned", r.negative_mentioned) else 0
+        cnt["first_recommendation"] += 1 if m.get("first_recommendation", r.first_recommendation) else 0
+        cnt["official_cited"] += 1 if m.get("official_cited", r.official_cited) else 0
+        cnt["content_cited"] += 1 if m.get("content_cited", r.content_cited) else 0
+        pc_total += int(m.get("param_claims_total") or 0)
+        pc_ok += int(m.get("param_claims_correct") or 0)
         for b in _j(r.brands_json, []):
             if b:
                 brand_c[b] = brand_c.get(b, 0) + 1
@@ -606,18 +1061,44 @@ def ai_summary(product_id: str = "", db: Session = Depends(get_db)):
                     site = ""
             if site:
                 site_c[site] = site_c.get(site, 0) + 1
-        for m in _j(r.missing_info_json, []):
-            key = m[:60]
+        for m_ in _j(r.missing_info_json, []):
+            key = m_[:60]
             if key:
                 missing_c[key] = missing_c.get(key, 0) + 1
 
-    def top(counter, n=12):
-        return sorted(({"name": k, "count": v} for k, v in counter.items()), key=lambda x: -x["count"])[:n]
+    n = len(runs)
+
+    def top(counter, n_=12):
+        return sorted(({"name": k, "count": v} for k, v in counter.items()), key=lambda x: -x["count"])[:n_]
+
+    def rate(k):
+        return round(cnt[k] / n, 4) if n else None
 
     return {
-        "runs_total": len(runs),
+        "runs_total": n,
+        "valid_sample": n,
+        "valid_sample_note": "有效样本 = 当前筛选条件下的 AI 分析记录条数（每条是一次独立提问回答）",
         "engines": engines,
         "our_mentioned": mentioned,
+        "rates": {
+            "brand_mention_rate": rate("brand_mentioned"),
+            "model_mention_rate": rate("model_mentioned"),
+            "positive_rate": rate("positive_recommendation"),
+            "negative_rate": rate("negative_mentioned"),
+            "first_rate": rate("first_recommendation"),
+            "official_citation_rate": rate("official_cited"),
+            "content_citation_rate": rate("content_cited"),
+            "param_accuracy": round(pc_ok / pc_total, 4) if pc_total else None,
+        },
+        "counts": {
+            "brand_mentioned": cnt["brand_mentioned"], "model_mentioned": cnt["model_mentioned"],
+            "positive_recommendation": cnt["positive_recommendation"],
+            "negative_mentioned": cnt["negative_mentioned"],
+            "first_recommendation": cnt["first_recommendation"],
+            "official_cited": cnt["official_cited"], "content_cited": cnt["content_cited"],
+            "param_claims_total": pc_total, "param_claims_correct": pc_ok,
+        },
+        "metric_definitions": effect_monitor.METRIC_DEFS,
         "brands_top": top(brand_c),
         "models_top": top(model_c),
         "sites_top": top(site_c),
@@ -658,7 +1139,10 @@ def article_dict(a: ContentArticle, product_name: str = "") -> dict:
         "title": a.title or "", "body": a.body or "",
         "tags": _j(a.tags_json, []), "summary": a.summary or "",
         "word_count": a.word_count or 0, "source": a.source or "llm",
-        "status": a.status or "pending_review", "meta": _j(a.meta_json, {}),
+        "status": a.status or "pending_review",
+        "version": int(a.version or 1), "approved_version": a.approved_version,
+        "fact_check": _j(a.fact_check_json, {}), "compliance": _j(a.compliance_json, {}),
+        "meta": _j(a.meta_json, {}),
         "reviews": [review_dict(r) for r in reviews],
         "created_at": _iso(a.created_at), "updated_at": _iso(a.updated_at),
     }
@@ -697,13 +1181,17 @@ def _enter_review_queue(db: Session, a: ContentArticle, reviewer: str, note: str
 
 
 @app.get("/api/content/recommend")
-def content_recommend(persona: str = "general", custom_persona: str = ""):
-    """人群 → 平台推荐（Agent 的平台匹配步骤；纯规则，可重复调用）。"""
+def content_recommend(persona: str = "general", custom_persona: str = "", product_id: str = "",
+                      db: Session = Depends(get_db)):
+    """人群 + 历史信号 → 平台推荐（v0.7：AI 引用/历史被引/收录/效果；冷启动回退原顺位规则）。"""
     if persona != "custom" and persona not in templates.PERSONA_MAP:
         raise HTTPException(400, f"persona 仅支持：{'/'.join(templates.PERSONA_MAP)} / custom")
     if persona == "custom" and not custom_persona.strip():
         raise HTTPException(400, "自定义人群请填写 custom_persona 描述")
-    return content_writer.recommend_platforms(persona, custom_persona)
+    signals = None
+    if product_id.strip().isdigit():
+        signals = geo_strategy.platform_signals(db, int(product_id))
+    return content_writer.recommend_platforms(persona, custom_persona, signals=signals)
 
 
 @app.post("/api/products/{pid}/content/generate", status_code=201)
@@ -714,6 +1202,11 @@ def generate_content(
     p = _get_product_or_404(db, pid)
     if not any((x.category or "") != "基础信息" for x in p.params):
         raise HTTPException(400, "商品知识库只有基础信息，请先补充技术参数 / 功能等参数再生成文章")
+    verified_nonbasic = [x for x in p.params
+                         if bool(x.verified) and (x.verify_status or "") != "conflict"
+                         and (x.category or "") != "基础信息"]
+    if not verified_nonbasic:
+        raise HTTPException(400, "知识库还没有已核验的非基础参数：正式内容生成只能使用已核验的商品事实，请先在商品详情页人工核验参数")
     persona = (body.persona or "general").strip()
     custom = (body.custom_persona or "").strip()
     if persona == "custom":
@@ -733,9 +1226,13 @@ def generate_content(
             raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
         plat_label = templates.PLATFORM_MAP[platform]["name"]
     else:
-        rec = content_writer.recommend_platforms(persona, custom)
+        signals = geo_strategy.platform_signals(db, p.id)
+        rec = content_writer.recommend_platforms(persona, custom, signals=signals)
         platform_auto = True
-        top = rec.get("top") or {}
+        recs = rec.get("recommendations") or []
+        enabled = [r for r in recs if not r.get("disabled")]
+        top = (rec.get("top") if rec.get("top") and not rec.get("top").get("disabled")
+               else (enabled[0] if enabled else (rec.get("top") or {})))
         resolved_platform = top.get("key") or "xiaohongshu"
         plat_label = templates.PLATFORM_MAP.get(resolved_platform, {}).get("name", resolved_platform) + "（自动匹配）"
 
@@ -794,7 +1291,7 @@ def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(
     a = _get_article_or_404(db, aid)
     if body.status is not None:
         raise HTTPException(400, "状态变更请通过人工审核接口：POST /api/content/articles/{id}/review")
-    changed = False
+    changed_fields = []
     if body.title is not None:
         t = body.title.strip()
         if not t:
@@ -802,7 +1299,7 @@ def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(
         t = t[:150]
         if t != (a.title or ""):
             a.title = t
-            changed = True
+            changed_fields.append("title")
     if body.body is not None:
         b = body.body.strip()
         if not b:
@@ -810,38 +1307,58 @@ def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(
         if b != (a.body or ""):
             a.body = b
             a.word_count = content_writer._count_words(b)
-            changed = True
+            changed_fields.append("body")
     if body.tags is not None:
         tags = []
         for x in body.tags:
-            s = str(x or "").strip().lstrip("#").strip()
-            if s and s not in tags:
-                tags.append(s[:40])
+            s_ = str(x or "").strip().lstrip("#").strip()
+            if s_ and s_ not in tags:
+                tags.append(s_[:40])
         tags = tags[:10]
         if tags != _j(a.tags_json, []):
             a.tags_json = json.dumps(tags, ensure_ascii=False)
-            changed = True
+            changed_fields.append("tags")
     if body.summary is not None:
-        s = body.summary.strip()[:300]
-        if s != (a.summary or ""):
-            a.summary = s
-            changed = True
-    # 审核通过/驳回后若修改了内容 → 自动重新进入「待人工审核」队列，不能绕过审核
-    if changed and a.status in ("approved", "rejected"):
-        _enter_review_queue(db, a, "系统", "内容修改后自动重新提交人工审核", action="resubmit")
-        # 内容变化后待发布任务失效：自动取消，避免浏览器子Agent 发布旧稿
+        s_ = body.summary.strip()[:300]
+        if s_ != (a.summary or ""):
+            a.summary = s_
+            changed_fields.append("summary")
+
+    if changed_fields:
         now_c = utcnow()
-        pubs = (db.query(ContentPublication)
-                .filter(ContentPublication.article_id == a.id, ContentPublication.status == "queued").all())
-        for pub in pubs:
-            pub.status = "canceled"
-            pub.result_note = "文章内容修改并重新进入人工审核，原发布任务自动取消"
-            pub.finished_at = now_c
-            pm = _j(pub.meta_json, {})
-            be = pm.get("browser_execution") if isinstance(pm.get("browser_execution"), dict) else {}
-            be.update({"status": "canceled", "finished_at": _iso(now_c), "note": pub.result_note})
-            pm["browser_execution"] = be
-            pub.meta_json = json.dumps(pm, ensure_ascii=False)
+        # 1) 版本号 +1，原审核通过版本失效
+        a.version = int(a.version or 1) + 1
+        a.approved_version = None
+        meta = _j(a.meta_json, {})
+        new_text = "\n".join([a.title or "", a.summary or "", a.body or ""])
+        kept_facts = []
+        for f in meta.get("facts_used") or []:
+            k, v = str(f.get("key") or ""), str(f.get("value") or "")
+            num = "".join(ch for ch in v if ch.isdigit() or ch == ".")[:8]
+            if (k and k in new_text) or (v and v in new_text) or (num and num in new_text):
+                kept_facts.append({"key": k, "value": v})
+        # 2) 自动重新执行结构化事实核验 + 合规审核
+        check, comp = _recompute_article_checks(db, a, facts_used=kept_facts)
+        meta = _j(a.meta_json, {})
+        hist = meta.get("version_history") if isinstance(meta.get("version_history"), list) else []
+        hist.append({"version": a.version, "changed_fields": changed_fields,
+                     "changed_at": _iso(now_c), "action": "manual_edit",
+                     "fact_check_passed": bool(check.get("passed"))})
+        meta["version_history"] = hist
+        meta["review"] = {"status": "pending_review", "submitted_by": "系统",
+                          "submitted_note": f"内容修改（{'/'.join(changed_fields)}）→ v{a.version}，"
+                                            f"原审核结果失效并自动重新核验",
+                          "submitted_at": _iso(now_c)}
+        a.meta_json = json.dumps(meta, ensure_ascii=False)
+        a.status = "pending_review"
+        db.add(ContentReview(article_id=a.id, action="resubmit", reviewer="系统",
+                             note=f"内容修改（{'/'.join(changed_fields)}）→ v{a.version}，"
+                                  f"自动重新执行事实核验({'通过' if check.get('passed') else '未通过'})与合规审核，重新进入人工审核",
+                             created_at=now_c))
+        # 3) queued / draft_saved 发布任务全部失效
+        _cancel_article_publications(
+            db, a.id, ("queued", "draft_saved"),
+            f"文章已修改至 v{a.version} 并重新进入人工审核，原发布任务失效", now_c)
     db.commit()
     db.refresh(a)
     p = db.get(Product, a.product_id)
@@ -850,34 +1367,45 @@ def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(
 
 @app.post("/api/content/articles/{aid}/review")
 def review_article(aid: int, body: schemas.ContentReviewRequest, db: Session = Depends(get_db)):
-    """人工审核动作：approve 通过 / reject 驳回（必填意见）/ resubmit 驳回后重新提交。"""
+    """人工审核动作：approve 通过 / reject 驳回（必填意见）/ resubmit 驳回后重新提交。
+    v0.7：通过前必须重新通过结构化事实核验；通过需绑定当前文章版本。"""
     a = _get_article_or_404(db, aid)
     action = (body.action or "").strip()
     reviewer = (body.reviewer or "").strip()[:60] or "人工审核员"
     note = (body.note or "").strip()[:1000]
     now = utcnow()
+    if action not in ("approve", "reject", "resubmit"):
+        raise HTTPException(400, "action 仅支持 approve / reject / resubmit")
 
-    if action == "approve":
-        if a.status != "pending_review":
+    if action in ("approve", "resubmit"):
+        if action == "approve" and a.status != "pending_review":
             raise HTTPException(400, f"仅「待人工审核」的文章可以通过审核（当前状态：{a.status}）")
-        a.status = "approved"
-        detail = note or "人工审核通过"
-        rec = ContentReview(article_id=a.id, action="approve", reviewer=reviewer, note=detail, created_at=now)
-        db.add(rec)
-        _set_review_meta(a, "approved", reviewer, detail, now)
+        if action == "resubmit" and a.status != "rejected":
+            raise HTTPException(400, "仅「已驳回」的文章可以重新提交审核（修改内容也会自动重新提交）")
+        meta_before = _j(a.meta_json, {})
+        check, comp = _recompute_article_checks(db, a, facts_used=meta_before.get("facts_used") or [])
+        if action == "approve" and not check.get("passed"):
+            errs = check.get("errors") or []
+            raise HTTPException(400, "结构化事实核验未通过，禁止审核通过/正式发布：" + "；".join(errs[:3]))
+        if action == "approve":
+            a.status = "approved"
+            a.approved_version = int(a.version or 1)
+            detail = note or "人工审核通过"
+            db.add(ContentReview(article_id=a.id, action="approve", reviewer=reviewer,
+                                 note=f"{detail}（v{a.approved_version}）", created_at=now))
+            _set_review_meta(a, "approved", reviewer, detail, now)
+        else:
+            _enter_review_queue(db, a, reviewer, note or "修改后重新提交人工审核", action="resubmit")
+            a.approved_version = None
     elif action == "reject":
         if a.status != "pending_review":
             raise HTTPException(400, f"仅「待人工审核」的文章可以驳回（当前状态：{a.status}）")
         if not note:
             raise HTTPException(400, "驳回必须填写审核意见（原因），便于修改或重新生成")
         a.status = "rejected"
-        rec = ContentReview(article_id=a.id, action="reject", reviewer=reviewer, note=note, created_at=now)
-        db.add(rec)
+        a.approved_version = None
+        db.add(ContentReview(article_id=a.id, action="reject", reviewer=reviewer, note=note, created_at=now))
         _set_review_meta(a, "rejected", reviewer, note, now)
-    elif action == "resubmit":
-        if a.status != "rejected":
-            raise HTTPException(400, "仅「已驳回」的文章可以重新提交审核（修改内容也会自动重新提交）")
-        _enter_review_queue(db, a, reviewer, note or "修改后重新提交人工审核", action="resubmit")
     else:
         raise HTTPException(400, "action 仅支持 approve / reject / resubmit")
 
@@ -944,6 +1472,10 @@ def publication_dict(p: ContentPublication) -> dict:
         "url": p.url or "", "post_id": p.post_id or "",
         "result_note": p.result_note or "", "evidence": _j(p.evidence_json, []),
         "worker": p.worker or "",
+        "article_version": int(p.article_version or 1), "article_hash": p.article_hash or "",
+        "product_snapshot_hash": p.product_snapshot_hash or "",
+        "product_snapshot": _j(p.product_snapshot_json, {}),
+        "idempotency_key": p.idempotency_key or "",
         "claimed_at": _iso(p.claimed_at), "finished_at": _iso(p.finished_at),
         "created_at": _iso(p.created_at), "updated_at": _iso(p.updated_at),
     }
@@ -958,11 +1490,23 @@ def _get_publication_or_404(db: Session, pub_id: int) -> ContentPublication:
 
 @app.post("/api/content/articles/{aid}/publish", status_code=201)
 def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depends(get_db)):
-    """发布主 Agent 生成发布任务：仅人工审核通过的文章可发布；同步完成预检/发布包/技能选择与浏览器计划。"""
+    """发布主 Agent 生成发布任务：仅已审核通过且事实核验通过的文章可发布；绑定文章版本 + 商品数据快照；幂等防重。"""
     a = _get_article_or_404(db, aid)
     if a.status != "approved":
         cur = {"pending_review": "待人工审核", "rejected": "已驳回"}.get(a.status, a.status)
         raise HTTPException(400, f"仅人工审核通过（approved）的文章可以发布，当前状态：{cur}；请先到「内容生产」完成人工审核")
+    cur_ver = int(a.version or 1)
+    if a.approved_version is not None and int(a.approved_version) != cur_ver:
+        raise HTTPException(400, f"审核通过版本 v{a.approved_version} 与当前文章版本 v{cur_ver} 不一致，请重新提交人工审核")
+    # 发布前按当前已核验知识库重新核验（旧文章也能得到最新核验结果）
+    meta_a = _j(a.meta_json, {})
+    check, comp = _recompute_article_checks(db, a, facts_used=meta_a.get("facts_used") or [])
+    if not check.get("passed"):
+        errs = check.get("errors") or []
+        raise HTTPException(400, "文章未通过结构化事实核验，禁止创建发布任务：" + "；".join(errs[:3]))
+    if a.approved_version is None:
+        a.approved_version = cur_ver
+    product = db.get(Product, a.product_id)
     platform = (body.platform or a.platform or "").strip()
     if platform not in templates.PLATFORM_MAP:
         raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
@@ -971,6 +1515,16 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
         raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」已停用发布：{disabled_reason}")
     if platform not in publish_orchestrator.PUBLISH_PLAYBOOKS:
         raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」暂未配置浏览器发布剧本")
+
+    article_hash = snapshots.article_content_hash(a)
+    psnap = snapshots.product_snapshot(product)
+    p_hash = psnap["snapshot_hash"]
+    idem = (body.idempotency_key or "").strip()[:160] or \
+        f"art{a.id}-v{cur_ver}-{platform}-{article_hash[:12]}-{p_hash[:12]}"
+    existing_idem = db.query(ContentPublication).filter(ContentPublication.idempotency_key == idem).first()
+    if existing_idem:
+        return publication_dict(existing_idem)   # 幂等：同键重复请求返回同一任务，不重复创建/发布
+
     existing = (db.query(ContentPublication)
                 .filter(ContentPublication.article_id == a.id, ContentPublication.platform == platform,
                         ContentPublication.status.in_(["queued", "processing", "published"]))
@@ -983,6 +1537,10 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
         data = publish_orchestrator.prepare_publication(a, platform, account)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    data["meta"]["binding"] = {
+        "article_version": cur_ver, "article_hash": article_hash,
+        "product_snapshot_hash": p_hash, "product_snapshot_facts": psnap.get("fact_count", 0),
+    }
     pub = ContentPublication(
         article_id=a.id, platform=platform, platform_label=templates.PLATFORM_MAP[platform]["name"],
         account=account, status="queued",
@@ -990,9 +1548,19 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
         preflight_json=json.dumps(data["preflight"], ensure_ascii=False),
         plan_json=json.dumps(data["plan"], ensure_ascii=False),
         meta_json=json.dumps(data["meta"], ensure_ascii=False),
+        article_version=cur_ver, article_hash=article_hash,
+        product_snapshot_json=json.dumps(psnap, ensure_ascii=False),
+        product_snapshot_hash=p_hash, idempotency_key=idem,
     )
     db.add(pub)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing_idem = db.query(ContentPublication).filter(ContentPublication.idempotency_key == idem).first()
+        if existing_idem:
+            return publication_dict(existing_idem)
+        raise HTTPException(409, "发布任务并发创建冲突，请刷新后重试")
     db.refresh(pub)
     return publication_dict(pub)
 
@@ -1039,20 +1607,46 @@ def get_publication_task(pub_id: int, db: Session = Depends(get_db)):
     return publication_dict(_get_publication_or_404(db, pub_id))
 
 
+def _expire_publication(db: Session, p: ContentPublication, reason: str):
+    now = utcnow()
+    p.status = "canceled"
+    p.result_note = reason[:1000]
+    p.finished_at = now
+    meta = _j(p.meta_json, {})
+    be = meta.get("browser_execution") if isinstance(meta.get("browser_execution"), dict) else {}
+    be.update({"status": "canceled", "finished_at": _iso(now), "note": p.result_note})
+    meta["browser_execution"] = be
+    p.meta_json = json.dumps(meta, ensure_ascii=False)
+    db.commit()
+
+
 @app.post("/api/publish/tasks/{pub_id}/claim")
 def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session = Depends(get_db)):
-    """浏览器发布子Agent 领取任务：queued → processing；已存草稿（draft_saved）的任务补齐封面/图片后可再次领取续发。"""
+    """浏览器发布子Agent 领取任务：原子条件更新防并发重复领取；领取前校验文章版本/快照绑定。"""
     p = _get_publication_or_404(db, pub_id)
     if p.status not in ("queued", "draft_saved"):
         st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
         raise HTTPException(400, f"仅待发布（queued）或已存草稿（draft_saved）任务可领取，当前任务 #{p.id} 状态：{st}")
+    article = db.get(ContentArticle, p.article_id)
+    product = db.get(Product, article.product_id) if article else None
+    issues = publish_orchestrator.publication_binding_issues(p, article, product)
+    if issues:
+        _expire_publication(db, p, "发布任务版本/快照失效：" + "；".join(issues))
+        raise HTTPException(409, "发布任务已失效：" + "；".join(issues))
     now = utcnow()
-    p.status = "processing"
-    p.worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
-    p.claimed_at = now
+    worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
+    res = db.execute(
+        update(ContentPublication)
+        .where(ContentPublication.id == pub_id, ContentPublication.status.in_(["queued", "draft_saved"]))
+        .values(status="processing", worker=worker, claimed_at=now)
+    )
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(409, "任务已被其他执行者领取或状态已变更，请刷新后查看")
+    p = db.get(ContentPublication, pub_id)
     meta = _j(p.meta_json, {})
     be = meta.get("browser_execution") if isinstance(meta.get("browser_execution"), dict) else {}
-    be.update({"status": "processing", "worker": p.worker, "started_at": _iso(now)})
+    be.update({"status": "processing", "worker": worker, "started_at": _iso(now)})
     meta["browser_execution"] = be
     p.meta_json = json.dumps(meta, ensure_ascii=False)
     db.commit()
@@ -1062,24 +1656,55 @@ def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session 
 
 @app.post("/api/publish/tasks/{pub_id}/result")
 def report_publication_result(pub_id: int, body: schemas.PublishResult, db: Session = Depends(get_db)):
-    """浏览器发布子Agent 回填结果：published / draft_saved / failed，由发布结果回填子Agent 校验并落库。"""
+    """浏览器发布子Agent 回填结果（v0.7）：幂等 + 并发控制 + 最终发布前版本/快照复核。"""
     p = _get_publication_or_404(db, pub_id)
-    if p.status not in ("queued", "processing", "draft_saved"):
-        st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
-        raise HTTPException(400, f"仅待发布/发布中/已存草稿的任务可回填结果，当前任务 #{p.id} 状态：{st}")
     status = (body.status or "").strip()
     if status not in ("published", "draft_saved", "failed"):
         raise HTTPException(400, "status 仅支持 published / draft_saved / failed")
     url, post_id = (body.url or "").strip()[:1024], (body.post_id or "").strip()[:128]
     note = (body.note or "").strip()[:1000]
+    worker = (body.worker or "").strip()
+    # 幂等：已发布任务的重复回填
+    if p.status == "published":
+        if status == "published" and url == (p.url or "") and post_id == (p.post_id or "") and (not worker or worker == (p.worker or "")):
+            return publication_dict(p)   # 幂等返回，不重复写入/发布
+        raise HTTPException(409, f"任务 #{p.id} 已发布，不能重复回填不同结果")
+    if p.status not in ("queued", "processing", "draft_saved"):
+        st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
+        raise HTTPException(400, f"仅待发布/发布中/已存草稿的任务可回填结果，当前任务 #{p.id} 状态：{st}")
     if status in ("published", "draft_saved") and not (url or note):
         raise HTTPException(400, "已发布 / 已存草稿请至少提供作品链接 url 或说明 note")
     if status == "failed" and not note:
         raise HTTPException(400, "发布失败请填写 note 说明失败原因")
+
+    # 最终发布前复核版本绑定（processing 状态也必须重新检查）
+    article = db.get(ContentArticle, p.article_id)
+    product = db.get(Product, article.product_id) if article else None
+    if status in ("published", "draft_saved") or p.status == "processing":
+        issues = publish_orchestrator.publication_binding_issues(p, article, product)
+        if issues:
+            if status != "failed":
+                _expire_publication(db, p, "发布前复核失败，任务作废：" + "；".join(issues))
+                raise HTTPException(409, "文章版本/商品快照已变更，发布任务已作废：" + "；".join(issues))
+    old_status = p.status
     try:
-        publish_orchestrator.record_result(p, status, url, post_id, note, (body.worker or "").strip(), body.evidence or [])
+        publish_orchestrator.record_result(p, status, url, post_id, note, worker, body.evidence or [])
     except ValueError as e:
         raise HTTPException(400, str(e))
+    # 并发控制：仅允许从 old_status 原子流转一次
+    res = db.execute(
+        update(ContentPublication)
+        .where(ContentPublication.id == pub_id, ContentPublication.status == old_status)
+        .values(status=p.status, url=p.url, post_id=p.post_id, result_note=p.result_note,
+                worker=p.worker, evidence_json=p.evidence_json, finished_at=p.finished_at,
+                meta_json=p.meta_json)
+    )
+    if res.rowcount != 1:
+        db.rollback()
+        cur = db.get(ContentPublication, pub_id)
+        if cur and cur.status == "published" and status == "published" and url == (cur.url or "") and post_id == (cur.post_id or ""):
+            return publication_dict(cur)
+        raise HTTPException(409, "任务状态已被并发修改，请刷新后查看")
     db.commit()
     db.refresh(p)
     return publication_dict(p)
@@ -1242,6 +1867,108 @@ def get_job(jid: int, db: Session = Depends(get_db)):
     return job_dict(j)
 
 
+# ---------------------------------------------------------------- 内容策略 / 资料补充任务（v0.7 模块六/七）
+
+@app.get("/api/products/{pid}/content-strategy")
+def product_content_strategy(pid: int, persona: str = "general", custom_persona: str = "",
+                             db: Session = Depends(get_db)):
+    """内容策略数据：AI 竞品 / 竞品被推荐原因 / AI 引用网站文章 / 我方公开信息缺口 / 历史效果 / 选题与渠道策略。"""
+    p = _get_product_or_404(db, pid)
+    return geo_strategy.build_content_strategy(db, p.id, persona=persona, custom_persona=custom_persona)
+
+
+@app.get("/api/products/{pid}/gap-tasks")
+def list_gap_tasks(pid: int, status: str = "", db: Session = Depends(get_db)):
+    p = _get_product_or_404(db, pid)
+    q = db.query(DataGapTask).filter(DataGapTask.product_id == p.id)
+    if status:
+        q = q.filter(DataGapTask.status == status)
+    rows = q.order_by(DataGapTask.priority.desc(), DataGapTask.id.desc()).all()
+    return {"product_id": p.id, "total": len(rows), "tasks": [geo_strategy.gap_task_dict(t) for t in rows]}
+
+
+@app.patch("/api/gap-tasks/{tid}")
+def update_gap_task(tid: int, body: schemas.GapTaskUpdate, db: Session = Depends(get_db)):
+    t = db.get(DataGapTask, tid)
+    if not t:
+        raise HTTPException(404, "资料补充任务不存在")
+    if body.status is not None:
+        if body.status not in ("open", "in_progress", "resolved", "ignored"):
+            raise HTTPException(400, "status 仅支持 open / in_progress / resolved / ignored")
+        t.status = body.status
+    if body.priority is not None:
+        t.priority = max(0, min(100, int(body.priority)))
+    if body.detail is not None:
+        t.detail = body.detail.strip()[:1000]
+    if body.source_hint is not None:
+        t.source_hint = body.source_hint.strip()[:500]
+    t.updated_at = utcnow()
+    db.commit()
+    db.refresh(t)
+    return geo_strategy.gap_task_dict(t)
+
+
+# ---------------------------------------------------------------- 模块七：GEO 效果监测
+
+@app.get("/api/effect/overview")
+def effect_overview(product_id: str = "", engine: str = "", question_id: str = "",
+                    channel: str = "", date_from: str = "", date_to: str = "",
+                    publication_id: str = "", db: Session = Depends(get_db)):
+    """发布前后效果对比：按商品/AI 平台/问题/发布时间/渠道筛选；同问题集对比；指标公式与有效样本量。"""
+    return effect_monitor.overview(
+        db, product_id=product_id, engine=engine, question_id=question_id, channel=channel,
+        date_from=date_from, date_to=date_to, publication_id=publication_id,
+    )
+
+
+@app.post("/api/effect/monitor", status_code=201)
+def create_monitor_record(body: schemas.EffectMonitorCreate, db: Session = Depends(get_db)):
+    p = _get_product_or_404(db, body.product_id)
+    ch = geo_strategy.map_channel_to_platform(body.channel or "") or (body.channel or "").strip()
+    if not ch:
+        raise HTTPException(400, "channel 不能为空（如 zhihu / smzdm / toutiao / 知乎…）")
+    st = (body.index_status or "unknown").strip().lower()
+    if st not in ("indexed", "not_indexed", "pending", "unknown"):
+        raise HTTPException(400, "index_status 仅支持 indexed / not_indexed / pending / unknown")
+    if body.publication_id:
+        pub = db.get(ContentPublication, body.publication_id)
+        if not pub:
+            raise HTTPException(400, "publication_id 不存在")
+    rec = IndexMonitorRecord(
+        product_id=p.id, publication_id=body.publication_id, article_id=body.article_id,
+        channel=ch[:64], url=(body.url or "").strip()[:1024], index_status=st,
+        engine=(body.engine or "").strip()[:64], note=(body.note or "").strip(),
+        checked_by=(body.checked_by or "").strip()[:64], checked_at=utcnow(),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return effect_monitor.monitor_dict(rec)
+
+
+@app.get("/api/effect/monitor")
+def list_monitor_records(product_id: str = "", channel: str = "", publication_id: str = "",
+                         db: Session = Depends(get_db)):
+    q = db.query(IndexMonitorRecord).order_by(IndexMonitorRecord.checked_at.desc(), IndexMonitorRecord.id.desc())
+    if product_id.strip().isdigit():
+        q = q.filter(IndexMonitorRecord.product_id == int(product_id))
+    if channel:
+        ch = geo_strategy.map_channel_to_platform(channel) or channel
+        q = q.filter(IndexMonitorRecord.channel == ch)
+    if publication_id.strip().isdigit():
+        q = q.filter(IndexMonitorRecord.publication_id == int(publication_id))
+    return [effect_monitor.monitor_dict(r) for r in q.limit(300).all()]
+
+
+@app.delete("/api/effect/monitor/{mid}", status_code=204)
+def delete_monitor_record(mid: int, db: Session = Depends(get_db)):
+    rec = db.get(IndexMonitorRecord, mid)
+    if not rec:
+        raise HTTPException(404, "收录监测记录不存在")
+    db.delete(rec)
+    db.commit()
+
+
 # ---------------------------------------------------------------- 统计
 
 @app.get("/api/stats")
@@ -1266,7 +1993,13 @@ def get_stats(db: Session = Depends(get_db)):
     publications_published = db.scalar(
         select(func.count(ContentPublication.id)).where(ContentPublication.status == "published")
     ) or 0
+    params_conflict = db.scalar(select(func.count(ProductParam.id)).where(ProductParam.conflict_flag.is_(True))) or 0
+    gap_tasks_open = db.scalar(select(func.count(DataGapTask.id)).where(DataGapTask.status == "open")) or 0
+    monitor_total = db.scalar(select(func.count(IndexMonitorRecord.id))) or 0
     return {
+        "params_conflict": params_conflict,
+        "gap_tasks_open": gap_tasks_open,
+        "monitor_records_total": monitor_total,
         "products_total": total_products,
         "products_by_status": by_status,
         "params_total": params_total,
