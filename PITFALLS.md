@@ -171,5 +171,11 @@
 - **解决**：新增 `app/migrate.py` 幂等 `ALTER TABLE ADD COLUMN` + 回填 + 唯一索引（启动自动/`python -m app.migrate`）；核验改为按小句（括号内逗号不切）取参数名与测试条件，`condition_tokens` 只返回真实档位/距离 token；LLM 只用于给录入引用补 note，其余一律丢弃并计数 `llm_citations_dropped`。
 - **预防**：涉及模型加列必须同时写迁移脚本与迁移测试；事实核验的上下文窗口按「小句」而不是固定字符数；任何外部模型产出与用户输入冲突时保留候选并标记待核验，不静默覆盖。
 
+### G-029 部署后 /health 仍显示旧版本号：docker-compose 里 hardcode 的 APP_VERSION 覆盖了代码默认值 `[亲历 2026-12-26]`
+- **现象**：push v0.7 代码后生产 `/health` 仍返回 `version: 0.6.0`，接口 `/api/effect/overview` 已存在（说明新代码已部署）。
+- **原因**：`docker-compose.yml` 的 `APP_VERSION=0.6.0` 环境变量覆盖了 `main.py` 的默认 `APP_VERSION`；升级代码版本时漏改 compose。
+- **解决**：同步修改 `docker-compose.yml` 为 `APP_VERSION=0.7.0` 并 push，CI 重建后 `/health` 返回 0.7.0；核对 `/api/products`、`/api/stats` 确认迁移后生产数据保留（3 商品/49 参数/11 文章/8 已发布）。
+- **预防**：发版清单固定包含「代码版本 + docker-compose APP_VERSION + 迁移脚本」三处同步核对；部署后用 `/health` 的 version 与 `/api/info` 端点清单双重确认。
+
 ---
 *持续更新。每次踩坑当场记录。*
