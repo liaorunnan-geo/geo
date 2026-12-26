@@ -229,3 +229,12 @@ def test_negated_remote_and_ad_phrase_not_false_positive():
     assert not any("遥控" in e for e in res["errors"])
     comp = content_writer.compliance_scan(_product(_params()), art, res, [_Q()])
     assert "最便宜" not in (comp.get("ad_law_hits") or [])
+
+
+def test_friend_laishuo_not_flagged_as_testimonial():
+    """「对中老年朋友来说」是常用转折，不是虚构他人证言；「室友说」仍要提醒。"""
+    res = _check({"title": "美的AB12", "body": "额定功率15W。对中老年朋友来说，操作简单。"})
+    assert res["passed"] is True
+    assert not any(("室友" in w or "他人评价" in w or "证言" in w) for w in res["warnings"])
+    res2 = _check({"title": "美的AB12", "body": "额定功率15W。室友说这风扇很安静。"})
+    assert any(("室友" in w or "证言" in w) for w in res2["warnings"])
