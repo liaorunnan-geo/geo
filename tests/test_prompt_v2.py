@@ -71,7 +71,7 @@ def test_article_meta_records_prompt_version_and_llm_prompt_is_v2(client, monkey
     """内容生成走 LLM 时：实际 Prompt 为 v2，文章 meta 记录 prompt_version。"""
     from app.agent import llm as llm_mod
 
-    assert content_writer.WRITE_PROMPT_VERSION == "v2.1-20261227"
+    assert content_writer.WRITE_PROMPT_VERSION == "v2.2-20261227"
     p = make_verified_product(client, name="美的AB12提示词测试")
     pid = p["id"]
     client.post(f"/api/products/{pid}/questions", json={
@@ -103,7 +103,7 @@ def test_article_meta_records_prompt_version_and_llm_prompt_is_v2(client, monkey
     assert len(arts) == 1
     a = arts[0]
     assert a["status"] == "pending_review"
-    assert a["meta"]["prompt_version"] == "v2.1-20261227"
+    assert a["meta"]["prompt_version"] == "v2.2-20261227"
     prompt = captured["prompt"]
     assert "GEO 写作效果规范" in prompt and "答案前置" in prompt and "可独立摘走" in prompt
     assert "已核验商品知识库" in prompt and "严禁编造" in prompt
