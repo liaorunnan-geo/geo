@@ -230,7 +230,7 @@ def condition_tokens(cond: str) -> list:
         tok = tok.replace("第", "")
         if tok not in out:
             out.append(tok)
-    for m in re.finditer(r"(?:距(?:离)?\s*(\d+(?:\.\d+)?)\s*(?:米|m)|(\d+(?:\.\d+)?)\s*(?:米|m)(?:处|距离)?)", s):
+    for m in re.finditer(r"(?:距(?:离)?\s*(\d+(?:\.\d+)?)\s*(?:米|m)(?!m|[A-Za-z²³])|(?<![\d.])(\d+(?:\.\d+)?)\s*(?:米|m)(?!m|[A-Za-z²³])(?:处|距离)?)", s):
         val = m.group(1) or m.group(2)
         if val:
             tok = f"距离{('%g' % float(val))}米"
@@ -265,7 +265,7 @@ KEY_HINT_GROUPS = [
     ("风量", ("送风量", "风量")),
     ("重量", ("整机重量", "净重", "毛重", "重量")),
     ("尺寸", ("产品尺寸", "机身尺寸", "整机尺寸", "尺寸", "长宽高")),
-    ("风速档位", ("风速档位", "档位", "档数", "风力档")),
+    ("风速档位", ("风速档位", "档位", "档数", "风力档", "档调速", "档风速", "档可调")),
     ("扇叶数量", ("扇叶数量", "扇叶", "风叶", "叶片")),
     ("上市时间", ("上市时间", "上市日期", "发布时间")),
     ("遥控距离", ("遥控距离",)),
@@ -332,7 +332,7 @@ def build_verified_facts(product) -> list:
 _NUM_UNIT_PATTERN = (
     r"(?<![\d.A-Za-z])"
     r"(\d+(?:\.\d+)?(?:\s*[×xX*]\s*\d+(?:\.\d+)?)*)\s*"
-    r"(kW|W|瓦特|瓦|dB|分贝|kg|公斤|千克|mm|毫米|cm|厘米|m³/min|m3/min|立方米/分钟|m³/分钟|"
+    r"(kW(?!h)|W|瓦特|瓦|dB|分贝|kg|公斤|千克|mm|毫米|cm|厘米|m³/min|m3/min|立方米/分钟|m³/分钟|"
     r"m³/h|m3/h|CFM|档|挡|片|元|块钱|块|小时|h(?![A-Za-z])|rpm|转/分)"
 )
 
@@ -428,7 +428,7 @@ def _close(a, b) -> bool:
 
 def clause_around(text: str, start: int, end: int) -> str:
     """取声明所在小句（按 ，,、；;。！？换行 切分，括号内逗号不切），避免相邻参数串扰。"""
-    delims = "，,、；;。\n！？!?"
+    delims = "，,、；;。\n！？!?｜|→"
     l, depth = start, 0
     while l > 0:
         ch = text[l - 1]

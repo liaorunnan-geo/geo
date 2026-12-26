@@ -160,3 +160,59 @@ def test_experience_claim_is_warning_not_fact_error():
     res = _check({"title": "美的AB12", "body": "额定功率15W，我实测一晚很安静。"})
     assert res["passed"] is True
     assert any("实测" in w or "亲历" in w for w in res["other_warnings"])
+
+
+def _structured_params():
+    return [
+        {"key": "售价", "value": "219", "unit": "元"},
+        {"key": "功率", "value": "3", "unit": "W", "test_conditions": "一档"},
+        {"key": "功率", "value": "18", "unit": "W", "test_conditions": "最大档"},
+        {"key": "噪声", "value": "24", "unit": "dB", "test_conditions": "一档，距风扇1米处"},
+        {"key": "噪声", "value": "56", "unit": "dB", "test_conditions": "最大档，距风扇1米处"},
+        {"key": "风量", "value": "15", "unit": "m³/min", "test_conditions": "最大档"},
+        {"key": "尺寸", "value": "230×230×320", "unit": "mm"},
+        {"key": "重量", "value": "1.2", "unit": "kg"},
+        {"key": "风速档位", "value": "9", "unit": "档"},
+        {"key": "摇头", "value": "左右 90° 自动摇头 + 上下 45° 手动俯仰", "category": "产品功能"},
+        {"key": "遥控", "value": "不支持", "category": "产品功能"},
+        {"key": "易拆洗", "value": "前网罩卡扣式设计，可拆下水洗", "category": "核心卖点"},
+    ]
+
+
+def test_structured_lists_with_units_conditions_and_budget_title_pass():
+    """结构化清单（｜/→/括号条件）、m³/min 与 mm 不被当成距离、9档、元档标题、无遥控/可拆洗 不误报。"""
+    body = (
+        "岚川 LC-90 是一台售价 219 元的桌面循环扇，一档噪声 24 dB(A)（1米距离），一档功率 3 W，最大档风量 15 m³/min。\n"
+        "• 尺寸：230×230×320 mm｜重量：1.2 kg（带提手）\n"
+        "• 风速档位：9 档｜噪声：24 dB(A)（一档，1米）→ 56 dB(A)（最大档，1米）\n"
+        "• 功率：3 W（一档）→ 18 W（最大档）\n"
+        "支持 9 档调速与左右 90° 自动摇头；前网罩可拆洗；不支持遥控、无遥控。\n"
+        "最大档风量 15 m³/min（测试条件：最大档）。\n"
+        "按 0.6 元/度电、每晚 8 小时估算，耗电约 0.024 kWh，电费约 1.4 分钱。"
+    )
+    res = _check({
+        "title": "200元档静音循环扇怎么选？岚川 LC-90 参数实解",
+        "summary": "岚川 LC-90 售价 219 元，一档噪声 24 dB(A)。",
+        "body": body,
+    }, params=_structured_params())
+    assert res["passed"] is True, res["errors"]
+    assert res["notes"]  # 预算/电费估算仍为 notes
+    # 24 dB 绑定一档条件，56 dB 绑定最大档条件
+    n24 = [v for v in res["verified_claims"] if v["value"] == "24"][0]
+    n56 = [v for v in res["verified_claims"] if v["value"] == "56"][0]
+    assert n24["test_conditions"] == "一档，距风扇1米处"
+    assert n56["test_conditions"] == "最大档，距风扇1米处"
+    assert any(f["claim"] == "可拆洗" for f in res["feature_claims_verified"])
+    # 未出现「遥控」正面宣称
+    assert not any("遥控" in e for e in res["errors"])
+
+
+def test_self_invented_thresholds_still_blocked_in_structured_article():
+    """自创阈值（≤26 dB、≤5 W 等）仍是阻断错误，不能被清理误报时放过。"""
+    res = _check({
+        "title": "岚川 LC-90 参数解读",
+        "body": "认准这 4 个硬指标：\n1. 一档噪声 ≤26 dB(A)（1米）——静音底线；\n2. 一档功率 ≤5 W——节能关键。",
+    }, params=_structured_params())
+    assert res["passed"] is False
+    errs = "；".join(res["errors"])
+    assert "26 dB" in errs and "5 W" in errs

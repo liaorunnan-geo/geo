@@ -216,7 +216,7 @@ def build_product_context(p, verified_only: bool = True) -> str:
 
 # ---------------------------------------------------------------- 写作 Prompt
 
-WRITE_PROMPT_VERSION = "v2-20261227"
+WRITE_PROMPT_VERSION = "v2.1-20261227"
 
 WRITE_PROMPT = """你是资深的 GEO（生成式引擎优化）内容策略专家，同时是「__PLATFORM_NAME__」平台的资深创作者。请根据目标人群、已核验的商品知识库、用户问题与 GEO 策略上下文，写一篇符合「__PLATFORM_NAME__」平台风格、稍作修改即可直接发布的文章。文章既要让真实读者快速得到答案，也要让 AI 引擎能稳定摘录、引用其中的独立事实句与结构化块。
 
@@ -253,10 +253,11 @@ __STRATEGY__
    - 短句为主：一句只讲一个事实或一个判断；尽量少写 60 字以上长句，长句拆成两三个短句。
    - 自包含句：关键句写明「品牌 + 型号」或明确主语，少用「它 / 这款 / 该机」开头，让单句被摘走也能读懂。
    - 平台适配：抖音 / B站 / 视频脚本仍按平台脚本结构写，口播台词短句直给；不要为了表格/FAQ 破坏脚本格式。
-4. 标题与小标题：标题严格遵守平台标题要求，并自然包含品牌 + 型号（出现一次即可，不堆砌）；小标题短而具体（约 ≤20 字），优先写成消费者会问的问题或直接结论（如「一档噪声多大？」「适合哪些人？」），不写成整段话。
+4. 标题与小标题：标题严格遵守平台标题要求，并必须自然包含品牌 + 型号（平台标题示例若未含品牌/型号，以本规则为准；品牌型号写一次即可，可写作「品牌 型号」，不堆砌）；小标题短而具体（约 ≤20 字），优先写成消费者会问的问题或直接结论（如「一档噪声多大？」「适合哪些人？」），不写成整段话。
 5. 边界与诚实：明确写出「适合谁 / 不适合谁」或使用边界；知识库没写的信息按红线处理，写「官方参数未标注，建议向客服确认」。
 6. 反关键词堆砌：自然融入品牌、型号与核心问题关键词；不要为触发 AI 引用而重复关键词或写空话；分点与表格是为了可读和可摘录，不是凑篇幅。
 7. 反模板腔：按平台语气自然衔接，避免每个小节都用同一个口号 / emoji 开头，也避免连续多段都用相同句式开头。
+8. 禁止自创标准与最高级：不得写知识库未提供的阈值、底线、门槛、区间、环境参考数值或对比性数字（如「≤…」「≥…」「低于…」「通常…以上」），也不得写「售价最低 / 最静音 / 唯一」等排他性结论；没有数据时只陈述已核验参数、适用场景与边界，不编造「选购硬指标 / 静音底线」。
 
 【写作红线（必须遵守）】
 1. 严禁编造：知识库里没有或未核验的参数、功能、认证、实测数据、销量、用户评价、促销价、竞品参数一律不能写；尤其不得声称知识库未提供的「电机类型（交流/直流变频/无刷）、能效等级、定时、遥控、摇头、智能控制、APP/WiFi、实测分贝、用户好评」等卖点；也不要编造未经证实的行业阈值、竞品或环境参考数值（如「选 60W 以下」「7 档以上」「普通空调约 45dB」）；做类比时只用定性说法（如「相当于正常交谈声」「接近翻书声」）。
@@ -266,13 +267,14 @@ __STRATEGY__
 5. 只讲已核验知识库中存在的功能。未核验/未写「定时」「遥控」就绝对不能声称产品支持；需要提及时，面向读者写「官方参数未标注，建议向客服确认」。
 6. 禁止虚构亲身经历：不得使用「亲测 / 实测 / 自用 / 我试过 / 我用了 / 我家娃和婆婆都睡得沉」等第一人称使用体验或他人证言；标题也不要出现「亲测 / 实测」。想贴近读者时，用第二人称场景建议（「如果你住宿舍…」「建议睡前先开一档试试」）。
 7. 不得写入任何 URL / 商品链接（知识库未提供时）；文章直接用于发布，不需要附链接。
-8. 标题和正文面向普通读者，禁止出现「知识库」「参数表」「模块」「查询数据」等内部术语；表达「没有依据」时写「官方参数未标注 / 详情页未写明」。
+8. 标题和正文面向普通读者，禁止出现「知识库」「已核验」「参数表」「模块」「查询数据」等内部术语；来源统一写「官方参数页标注 / 官方参数」；表达「没有依据」时写「官方参数未标注 / 详情页未写明」。
 9. 策略上下文中的竞品参数/理由/引用文章只是选题参考，不属于我方事实，不能写成「我方产品也具备…」。
 __EXTRA__
 
 【发布前自检（内部执行，在 self_check 中确认）】
 - 每个数字、单位、测试条件都能在【已核验商品知识库】中找到？找不到就删掉，或改成「官方参数未标注，建议向客服确认」；
 - 是否出现未核验的功能、认证、实测、用户评价、价格或竞品参数？有则删除；
+- 是否出现知识库没有的阈值、底线、门槛、对比数字或「最低 / 最静音 / 唯一」等排他性说法？有则删除；
 - 是否做到：答案前置；每个主要小节有可直接摘录的自包含句；长文平台的表格/清单、列表、FAQ 等待抽取块齐全？
 
 【输出】严格输出 JSON（不要 markdown 代码块、不要任何解释文字）：
@@ -525,7 +527,7 @@ _NEG_WORDS = ("没有", "没写", "不含", "不支持", "不具备", "不带", 
 FEE_CONTEXT = ("电费", "电价", "度电", "耗电", "用电", "每晚", "一晚", "一晚", "一年", "夏天", "冬天",
                "折算", "估算", "假设", "平均每天", "每小时", "每小时")
 DISCOUNT_CONTEXT = ("优惠", "立减", "满减", "券", "返现", "补贴", "省下", "节省", "便宜了", "折扣")
-BUDGET_CONTEXT = ("预算", "以内", "以下", "左右", "不超过", "元内", "价位", "不到")
+BUDGET_CONTEXT = ("预算", "以内", "以下", "左右", "不超过", "元内", "价位", "不到", "元档", "略超", "价格带")
 PRICE_CLAIM_CONTEXT = ("售价", "价格", "定价", "到手价", "官方价", "报价", "现价", "仅需", "只要", "原价", "划线价", "指导价")
 
 _FAMILY_DEFAULT_KEYS = {
@@ -562,9 +564,9 @@ def _claim_asserted(text: str, claim: str) -> bool:
         for sep in ("。", "！", "？", "\n", "；", ";"):
             if sep in after:
                 after = after.split(sep, 1)[0]
-        negated = any(w in before for w in _NEG_WORDS) or any(
+        negated = (any(w in before for w in _NEG_WORDS) or any(
             w in after for w in _NEG_WORDS + ("无缘", "不在此列", "不包含")
-        )
+        ) or before.rstrip().endswith(("无", "没", "没有", "未配", "不配")))
         if not negated:
             return True
         idx = i + len(needle)
@@ -597,16 +599,24 @@ def _fact_negative_value(value: str) -> bool:
     return v in ("不支持", "无", "否", "没有", "不具备", "不带", "false", "no", "0", "") or v.startswith("不支持")
 
 
+_FEATURE_SYNONYMS = {
+    "可拆洗": ("易拆洗", "拆洗", "可拆", "水洗"),
+    "易拆洗": ("可拆洗", "拆洗", "可拆", "水洗"),
+    "可水洗": ("水洗", "可拆洗", "易拆洗"),
+}
+
+
 def _feature_support(claim: str, facts: list):
     """返回 (supported_positive, explicit_negative, matched_fact)。"""
+    alts = [claim] + list(_FEATURE_SYNONYMS.get(claim, ()))
     for f in facts:
         val = str(f.get("value") or "")
         key = str(f.get("key") or "")
-        # 1) 值里直接出现该能力（如 电机类型=直流无刷电机 ← 宣称「直流无刷」）
-        if _contains_ci(val, claim) and not _fact_negative_value(val):
+        # 1) 值里直接出现该能力（如 电机类型=直流无刷电机 ← 宣称「直流无刷」；「易拆洗」可支持「可拆洗」）
+        if any(_contains_ci(val, a) for a in alts) and not _fact_negative_value(val):
             return True, False, f
         # 2) 参数名就是该能力（如 遥控=支持 / 遥控=不支持）
-        if claim in key or key in claim:
+        if any((a in key or key in a) for a in alts):
             if _fact_negative_value(val):
                 return False, True, f
             if val.strip() not in ("", "0"):
@@ -616,7 +626,7 @@ def _feature_support(claim: str, facts: list):
 
 def _clause_around(text: str, start: int, end: int) -> str:
     """取声明所在小句（按 ，,、；;。！？换行 切分，但括号内的逗号不切），避免相邻小句的测试条件/参数名串扰。"""
-    delims = "，,、；;。\n！？!?"
+    delims = "，,、；;。\n！？!?｜|→"
     l = start
     depth = 0
     while l > 0:
@@ -730,7 +740,8 @@ def validate_article(product, article: dict, questions) -> dict:
         hints = factlib.key_hint_from_context(local)
         if not hints:
             hints = _FAMILY_DEFAULT_KEYS.get(claim.get("family"), ())
-        cond_hint = factlib.extract_condition_hint(local)
+        cond_src = local.replace(claim["match"], " ") if claim.get("match") else local
+        cond_hint = factlib.extract_condition_hint(cond_src)
         claim_m = dict(claim)
         claim_m["hint_keys"] = hints
         claim_m["condition"] = cond_hint
