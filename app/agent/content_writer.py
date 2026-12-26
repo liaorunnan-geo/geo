@@ -525,7 +525,7 @@ _NEG_WORDS = ("没有", "没写", "不含", "不支持", "不具备", "不带", 
               "如需", "如需要", "若需", "如果需", "是否支持", "是否具备", "确认是否", "建议向",
               "非最低", "非实测", "非实验室", "非官方")
 
-FEE_CONTEXT = ("电费", "电价", "度电", "耗电", "用电", "每晚", "一晚", "一晚", "一年", "夏天", "冬天",
+FEE_CONTEXT = ("电费", "电价", "度电", "耗电", "用电", "每晚", "一晚", "整晚", "一晚", "一年", "夏天", "冬天",
                "折算", "估算", "假设", "平均每天", "每小时", "每小时")
 DISCOUNT_CONTEXT = ("优惠", "立减", "满减", "券", "返现", "补贴", "省下", "节省", "便宜了", "折扣")
 BUDGET_CONTEXT = ("预算", "以内", "以下", "左右", "不超过", "元内", "价位", "不到", "元档", "略超", "价格带")
@@ -728,6 +728,17 @@ def validate_article(product, article: dict, questions) -> dict:
         if unit == "小时" and re.search(r"电费|电价|度电|每晚|一晚|每天|估算|假设|按|折算|计算", sentence):
             note(f"「{claim['match']}」为电费估算的使用时长假设，非商品事实参数")
             continue
+
+        # 1d1b 「4档定时」= 定时程序数量，不是风速档位（与已核验定时值个数一致才算）
+        if unit == "档" and "定时" in local and not re.search(r"风速|风力|调速|档位", local):
+            try:
+                n = int(float(claim.get("num") or 0))
+            except Exception:
+                n = -1
+            timer_facts = [f for f in facts if f.get("key") == "定时"]
+            if n > 0 and any(len(f.get("numbers") or []) == n for f in timer_facts):
+                note(f"「{claim['match']}」为定时档位数量（与已核验定时值个数一致），非风速档位声明")
+                continue
 
         # 1d2 「N档」在测试条件语境（如「噪声26dB（1档）」）是条件描述，不是独立商品参数声明
         if unit == "档":
