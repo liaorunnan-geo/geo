@@ -567,7 +567,7 @@ def _claim_asserted(text: str, claim: str) -> bool:
                 after = after.split(sep, 1)[0]
         negated = (any(w in before for w in _NEG_WORDS) or any(
             w in after for w in _NEG_WORDS + ("无缘", "不在此列", "不包含")
-        ) or before.rstrip().endswith(("无", "没", "没有", "未配", "不配", "非")))
+        ) or before.rstrip().endswith(("无", "没", "没有", "未配", "不配", "非", "不")))
         if not negated:
             return True
         idx = i + len(needle)
@@ -918,7 +918,15 @@ def compliance_scan(product, raw: dict, check: dict, questions) -> dict:
     ]
     text = "\n".join([raw.get("title", ""), raw.get("summary", ""), raw.get("body", "")])
     issues = []
-    ad_hits = [p for p in AD_LAW_PHRASES if p in text]
+    ad_hits = []
+    for p in AD_LAW_PHRASES:
+        idx = text.find(p)
+        while idx >= 0:
+            before = text[max(0, idx - 4):idx]
+            if not re.search(r"[不非无没未]", before):   # 「不是最便宜 / 不追求最好」等否定语境不算极限词宣称
+                ad_hits.append(p)
+                break
+            idx = text.find(p, idx + 1)
     if ad_hits:
         issues.append({"level": "warn", "item": "广告法极限词",
                        "detail": "命中绝对化/违禁表述：" + "、".join(ad_hits[:8]) + "；建议改为客观表述"})

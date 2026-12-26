@@ -219,3 +219,13 @@ def test_self_invented_thresholds_still_blocked_in_structured_article():
     assert res["passed"] is False
     errs = "；".join(res["errors"])
     assert "26 dB" in errs and "5 W" in errs
+
+
+def test_negated_remote_and_ad_phrase_not_false_positive():
+    """「不遥控 / 无遥控」不当作正面宣称遥控；「不是最便宜」不当作极限词宣称。"""
+    art = {"title": "美的AB12参数解读", "body": "美的AB12不遥控、无遥控，操作全靠机身按键；这个价格不是最便宜，但参数透明。"}
+    res = _check(art, params=_params())
+    assert res["passed"] is True, res["errors"]
+    assert not any("遥控" in e for e in res["errors"])
+    comp = content_writer.compliance_scan(_product(_params()), art, res, [_Q()])
+    assert "最便宜" not in (comp.get("ad_law_hits") or [])
