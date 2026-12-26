@@ -158,6 +158,7 @@ def run_content_job(job_id: int):
             "cover_text": raw.get("cover_text", ""),
             "self_check": raw.get("self_check", ""),
             "model": (os.getenv("LLM_MODEL") or "") if ctx["source"] == "llm" else "rule",
+            "prompt_version": content_writer.WRITE_PROMPT_VERSION,
             "data_gap_task_ids": [g["id"] for g in new_gaps],
             "orchestration": {
                 "orchestrator": ORCHESTRATOR,

@@ -216,7 +216,9 @@ def build_product_context(p, verified_only: bool = True) -> str:
 
 # ---------------------------------------------------------------- 写作 Prompt
 
-WRITE_PROMPT = """你是资深的 GEO（生成式引擎优化）内容策略专家，同时是「__PLATFORM_NAME__」平台的资深创作者。请根据目标人群、已核验的商品知识库、用户问题与 GEO 策略上下文，写一篇符合「__PLATFORM_NAME__」平台风格、稍作修改即可发布的文章。
+WRITE_PROMPT_VERSION = "v2-20261227"
+
+WRITE_PROMPT = """你是资深的 GEO（生成式引擎优化）内容策略专家，同时是「__PLATFORM_NAME__」平台的资深创作者。请根据目标人群、已核验的商品知识库、用户问题与 GEO 策略上下文，写一篇符合「__PLATFORM_NAME__」平台风格、稍作修改即可直接发布的文章。文章既要让真实读者快速得到答案，也要让 AI 引擎能稳定摘录、引用其中的独立事实句与结构化块。
 
 【目标人群】
 __PERSONA__
@@ -238,6 +240,24 @@ __STRATEGY__
 - 篇幅要求：__PLATFORM_LENGTH__
 - 平台禁忌：__PLATFORM_AVOID__
 
+【GEO 写作效果规范（在符合平台风格与篇幅的前提下必须做到）】
+1. 答案前置：开头 1~3 句内直接给出核心结论（适合谁、售价、最关键 2~3 个已核验事实），不要用泛泛的行业/时代铺垫开场；每个小节的第一句先直接回答本节要解决的问题，再展开依据。
+2. 可抽取块（长文平台：知乎 / 什么值得买 / 微信公众号 尽量完整；小红书 / 今日头条 至少做到 ①~③；视频脚本平台保留脚本格式、口播仍用短句直答）：
+   ① 一句可独立摘走的定义/结论句：写成「品牌 + 型号 是一台/一款……，售价 X 元」这类单看就能懂的陈述，不依赖前文；
+   ② 带单位的数字：关键参数写成「数值 + 单位 + 测试条件（如有）」，如「一档噪声 28 dB(A)（1 米距离）」；
+   ③ 对比 / 参数表格或结构化清单：同口径参数用 Markdown 表格或对齐的分点清单呈现（长文平台至少 1 处表格或参数速览清单）；
+   ④ 编号步骤 / 分点清单：选购标准、使用建议、场景清单用有序或无序列表，不要写成一大段；
+   ⑤ FAQ（长文平台 2~4 问，篇幅紧张可 1~2 问）：问题用消费者问法（可取自【用户问题】），每问答案第一句直接回答。
+3. 句法与段落：
+   - 短段落：每段 2~4 句、约 40~100 字，避免大段文字墙；超过就拆段。
+   - 短句为主：一句只讲一个事实或一个判断；尽量少写 60 字以上长句，长句拆成两三个短句。
+   - 自包含句：关键句写明「品牌 + 型号」或明确主语，少用「它 / 这款 / 该机」开头，让单句被摘走也能读懂。
+   - 平台适配：抖音 / B站 / 视频脚本仍按平台脚本结构写，口播台词短句直给；不要为了表格/FAQ 破坏脚本格式。
+4. 标题与小标题：标题严格遵守平台标题要求，并自然包含品牌 + 型号（出现一次即可，不堆砌）；小标题短而具体（约 ≤20 字），优先写成消费者会问的问题或直接结论（如「一档噪声多大？」「适合哪些人？」），不写成整段话。
+5. 边界与诚实：明确写出「适合谁 / 不适合谁」或使用边界；知识库没写的信息按红线处理，写「官方参数未标注，建议向客服确认」。
+6. 反关键词堆砌：自然融入品牌、型号与核心问题关键词；不要为触发 AI 引用而重复关键词或写空话；分点与表格是为了可读和可摘录，不是凑篇幅。
+7. 反模板腔：按平台语气自然衔接，避免每个小节都用同一个口号 / emoji 开头，也避免连续多段都用相同句式开头。
+
 【写作红线（必须遵守）】
 1. 严禁编造：知识库里没有或未核验的参数、功能、认证、实测数据、销量、用户评价、促销价、竞品参数一律不能写；尤其不得声称知识库未提供的「电机类型（交流/直流变频/无刷）、能效等级、定时、遥控、摇头、智能控制、APP/WiFi、实测分贝、用户好评」等卖点；也不要编造未经证实的行业阈值、竞品或环境参考数值（如「选 60W 以下」「7 档以上」「普通空调约 45dB」）；做类比时只用定性说法（如「相当于正常交谈声」「接近翻书声」）。
 2. 消费者关心但知识库未提供/未核验的信息（即策略上下文里的「公开信息缺口」）：只能提醒「选购时建议向客服确认」，不得给出我方的具体数值或肯定结论；涉及竞品只做类型/品类层面的客观讨论，不得编造任何品牌型号的参数与评价。
@@ -250,6 +270,11 @@ __STRATEGY__
 9. 策略上下文中的竞品参数/理由/引用文章只是选题参考，不属于我方事实，不能写成「我方产品也具备…」。
 __EXTRA__
 
+【发布前自检（内部执行，在 self_check 中确认）】
+- 每个数字、单位、测试条件都能在【已核验商品知识库】中找到？找不到就删掉，或改成「官方参数未标注，建议向客服确认」；
+- 是否出现未核验的功能、认证、实测、用户评价、价格或竞品参数？有则删除；
+- 是否做到：答案前置；每个主要小节有可直接摘录的自包含句；长文平台的表格/清单、列表、FAQ 等待抽取块齐全？
+
 【输出】严格输出 JSON（不要 markdown 代码块、不要任何解释文字）：
 {
   "title": "文章标题",
@@ -261,6 +286,24 @@ __EXTRA__
   "facts_used": [{"key": "使用的已核验参数名", "value": "使用的具体数值+单位"}],
   "self_check": "一句话确认本文没有编造知识库以外的参数"
 }"""
+
+
+def build_write_prompt(product, persona_block: str, platform: dict, questions,
+                       extra: str = "", strategy: dict = None) -> str:
+    """组装文章生成 Prompt（v2：平台规范 + GEO 可抽取块/答案前置/自包含句 + 原有事实红线）。"""
+    return (WRITE_PROMPT
+            .replace("__PLATFORM_NAME__", platform["name"])
+            .replace("__PERSONA__", persona_block)
+            .replace("__PRODUCT__", build_product_context(product, verified_only=True))
+            .replace("__QUESTIONS__", _questions_block(questions))
+            .replace("__STRATEGY__", format_strategy_brief(strategy or {}))
+            .replace("__PLATFORM_AUDIENCE__", platform["audience"])
+            .replace("__PLATFORM_STYLE__", platform["style"])
+            .replace("__PLATFORM_TITLE__", platform["title_rule"])
+            .replace("__PLATFORM_STRUCTURE__", platform["structure"])
+            .replace("__PLATFORM_LENGTH__", platform["length"])
+            .replace("__PLATFORM_AVOID__", platform["avoid"])
+            .replace("__EXTRA__", ("\n【本次额外要求】\n" + extra.strip()[:500]) if extra.strip() else ""))
 
 
 def format_strategy_brief(strategy: dict) -> str:
@@ -371,19 +414,7 @@ def _parse_article(content: str) -> dict:
 
 def llm_write(product, persona_block: str, platform: dict, questions, extra: str = "",
               strategy: dict = None) -> dict:
-    prompt = (WRITE_PROMPT
-              .replace("__PLATFORM_NAME__", platform["name"])
-              .replace("__PERSONA__", persona_block)
-              .replace("__PRODUCT__", build_product_context(product, verified_only=True))
-              .replace("__QUESTIONS__", _questions_block(questions))
-              .replace("__STRATEGY__", format_strategy_brief(strategy or {}))
-              .replace("__PLATFORM_AUDIENCE__", platform["audience"])
-              .replace("__PLATFORM_STYLE__", platform["style"])
-              .replace("__PLATFORM_TITLE__", platform["title_rule"])
-              .replace("__PLATFORM_STRUCTURE__", platform["structure"])
-              .replace("__PLATFORM_LENGTH__", platform["length"])
-              .replace("__PLATFORM_AVOID__", platform["avoid"])
-              .replace("__EXTRA__", ("\n【本次额外要求】\n" + extra.strip()[:500]) if extra.strip() else ""))
+    prompt = build_write_prompt(product, persona_block, platform, questions, extra, strategy)
     content = llm._post_chat(
         [
             {"role": "system", "content": "你是严谨的 GEO 内容创作专家，只依据给定的已核验商品知识库写作，只输出严格 JSON。"},
