@@ -428,7 +428,7 @@ def _close(a, b) -> bool:
 
 def clause_around(text: str, start: int, end: int) -> str:
     """取声明所在小句（按 ，,、；;。！？换行 切分，括号内逗号不切），避免相邻参数串扰。"""
-    delims = "，,、；;。\n！？!?｜|→+"
+    delims = "，,、；;。\n！？!?｜|→+/／"
     l, depth = start, 0
     while l > 0:
         ch = text[l - 1]

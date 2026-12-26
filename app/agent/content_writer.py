@@ -567,7 +567,7 @@ def _claim_asserted(text: str, claim: str) -> bool:
                 after = after.split(sep, 1)[0]
         negated = (any(w in before for w in _NEG_WORDS) or any(
             w in after for w in _NEG_WORDS + ("无缘", "不在此列", "不包含")
-        ) or before.rstrip().endswith(("无", "没", "没有", "未配", "不配")))
+        ) or before.rstrip().endswith(("无", "没", "没有", "未配", "不配", "非")))
         if not negated:
             return True
         idx = i + len(needle)
@@ -627,7 +627,7 @@ def _feature_support(claim: str, facts: list):
 
 def _clause_around(text: str, start: int, end: int) -> str:
     """取声明所在小句（按 ，,、；;。！？换行 切分，但括号内的逗号不切），避免相邻小句的测试条件/参数名串扰。"""
-    delims = "，,、；;。\n！？!?｜|→+"
+    delims = "，,、；;。\n！？!?｜|→+/／"
     l = start
     depth = 0
     while l > 0:
@@ -745,16 +745,24 @@ def validate_article(product, article: dict, questions) -> dict:
             hints = _FAMILY_DEFAULT_KEYS.get(claim.get("family"), ())
         cond_src = local.replace(claim["match"], " ") if claim.get("match") else local
         cond_hint = factlib.extract_condition_hint(cond_src)
-        if claim.get("family") != "noise":
-            # 距离只属于噪声测试条件；其它物理量（功率/风量/尺寸…）不受同句「1米距离」串扰
+        fam = claim.get("family")
+        if fam == "noise":
+            pass  # 噪声保留全部条件：档位 + 距离
+        elif fam in ("power", "airflow"):
+            # 功率/风量只认档位条件；不受同句「1米距离」串扰
             cond_hint = "；".join(t for t in (cond_hint or "").split("；") if t and not t.startswith("距离"))
+        else:
+            # 尺寸/重量/定时/档位等家族没有「测试条件」语义（如「四档机械定时」不是 6 小时的测试条件）
+            cond_hint = ""
         claim_m = dict(claim)
         claim_m["hint_keys"] = hints
         claim_m["condition"] = cond_hint
         fam = claim.get("family")
         cand = factlib.match_claim_to_facts(claim, facts)
         if hints:
-            cand = [f for f in cand if factlib.fact_key_matches_hint(f.get("key", ""), hints)]
+            cand_h = [f for f in cand if factlib.fact_key_matches_hint(f.get("key", ""), hints)]
+            if cand_h:
+                cand = cand_h   # 线索过滤有结果才采用；线索被「尺寸/重量」等并列标签带偏时回退同族匹配
         if cond_hint:
             cand_cond = [f for f in cand if factlib.condition_matches(cond_hint, f.get("test_conditions", ""))]
         else:
