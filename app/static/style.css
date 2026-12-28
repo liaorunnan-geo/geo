@@ -470,3 +470,13 @@ input:focus, textarea:focus, select:focus { border-color: var(--primary); box-sh
 .strategy-grid .ai-block { border: 1px solid rgba(100,116,139,.2); border-radius: 10px; padding: 10px 12px; }
 .gap-list li { margin-bottom: 4px; }
 tr.row-conflict td { background: rgba(220, 38, 38, .06); }
+
+/* ---------- v0.7.2：批量生成 ---------- */
+.batch-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px 18px; margin-top: 4px; }
+.batch-label { font-size: 12px; color: var(--muted, #64748b); margin-bottom: 6px; }
+.batch-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.batch-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px; border: 1px solid rgba(100,116,139,.3); border-radius: 14px; cursor: pointer; font-size: 13px; user-select: none; }
+.batch-chip input { margin: 0; }
+.batch-chip.on { background: rgba(37,99,235,.08); border-color: rgba(37,99,235,.55); color: #1d4ed8; }
+.batch-chip.dis { opacity: .45; cursor: not-allowed; text-decoration: line-through; }
+.batch-check { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 13px; cursor: pointer; }

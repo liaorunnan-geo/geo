@@ -160,3 +160,26 @@ Prompt 红线之外，代码级后处理独立校验，结果写入文章 `meta`
 - 条件按物理量族归属：噪声=档位+距离，功率/风量=仅档位，尺寸/重量/定时/档位等不带条件（修「6小时四档机械定时」误判条件、「1米距离」串扰「+3 W功耗组合」）；
 - 线索过滤为空时回退同族值匹配（修「尺寸/重量：230×230×320 mm」误取重量线索）；`非APP控制` 等「非」前缀否定；`功耗` 计入功率线索。
 - 追加：`整晚` 计入电费语境（「最大档 18 W，整晚约 0.086 元」记为推导 note 而非售价错误）；`4档定时`（定时程序数量，与已核验定时值个数一致）记 note，不按风速档位报错。
+
+
+## 12. 批量生成 · 一次产出多篇（v0.7.2，2026-12-28）
+
+**接口**：`POST /api/products/{pid}/content/generate-batch`（`/api/info` endpoints 已登记）
+
+**请求**（`ContentBatchGenerateRequest`）：
+- `personas`：人群列表，默认 `["value_buyer","student","senior"]`
+- `platforms`：平台列表，默认 `["zhihu","toutiao","smzdm"]`（图文主力平台）；其余平台由用户主动勾选；已停用渠道（当前小红书）显式传入会返回 400
+- `combos`：显式组合 `[{"persona":"student","platform":"zhihu"}]`（优先于 personas×platforms）
+- `question_ids`：所选问题；`split_questions=true`（默认）时按「组合序号 i 取 qids[i::N]」轮流分配，避免每篇都写同一组；否则每篇共用同一组；为空则各篇默认走重点问题（orchestrator 原逻辑）
+- `max_articles`：单次上限 1~12（默认 12），超出返回 400
+- `extra` / `custom_persona`
+
+**行为**：
+1. 校验与单篇一致：必须有已核验非基础参数；每个组合生成一个独立 `CollectionJob`（`input_type=content_writing`，options 带 `batch_id`），`input_summary` 标注批次与序号；
+2. 后台执行 `_run_batch_jobs`：PostgreSQL 下 `ThreadPoolExecutor` 并发 3（`CONTENT_BATCH_WORKERS` 可调），每个 job 独立 Session；SQLite（测试）顺序执行避免写锁；
+3. 每篇仍走完整 7 子 Agent 链路 → 结构化事实核验 → `pending_review`；不绕过审核、不共享文章版本；
+4. 返回 `{batch_id, total, split_questions, question_ids, jobs:[{job_id, persona, platform, question_ids,...}]}`；前端按 job 轮询进度。
+
+**前端**：内容生产页新增「批量生成 · 一次产出多篇」卡片：人群多选（默认 value_buyer/student/senior）、平台多选（停用渠道置灰不可选，默认知乎/头条/值得买）、「问题按组合轮流分配」勾选、实时预览篇数（>12 提示）、批量任务进度表（任务/人群/平台/问题/状态），全部完成后刷新文章列表。
+
+**测试**：`tests/test_batch_generation.py`（5 项）——2×2 矩阵 + split 分配 4 篇全部事实核验通过；不 split 共用问题；去重/停用平台/超上限/空输入 400；默认组合（3×3=9 篇、排除停用渠道）；未核验参数拒绝。全量 `pytest tests -q` → **56 passed**。

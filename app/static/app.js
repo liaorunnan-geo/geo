@@ -19,6 +19,8 @@
   /* 模块四：内容生产（跨页面保留工作台状态） */
   const CONTENT_FILTER = { platform: '', persona: '', status: '' };
   const CONTENT_FORM = { productId: '', persona: 'student', platform: '', extra: '', rec: null, questions: [], selected: {}, customizedQuestions: false };
+  const BATCH_FORM = { personas: null, platforms: null };
+  let BATCH_LAST_HTML = '';
   const ART_STATUS_LABEL = { pending_review: '待人工审核', approved: '审核通过', rejected: '已驳回', draft: '待人工审核' };
   const ART_STATUS_BADGE = { pending_review: 'pending_review', approved: 'approved', rejected: 'rejected', draft: 'draft' };
   const REVIEW_ACTION_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', resubmit: '重新提交审核' };
@@ -1542,6 +1544,19 @@
         '</div>' +
         '<div id="content-live" class="job-live hidden"></div>' +
       '</section>' +
+      '<section class="card" id="batch-studio">' +
+        '<div class="cat-head"><h3>批量生成 · 一次产出多篇</h3><span class="muted small">按「人群 × 平台」矩阵一次性排队生成，每篇独立走完整 Agent 链路 + 事实核验 → 待人工审核；问题取第 3 步勾选（默认重点问题）</span></div>' +
+        '<div class="batch-cols">' +
+          '<div><div class="batch-label">人群（可多选）</div><div id="batch-personas" class="batch-chips"></div></div>' +
+          '<div><div class="batch-label">平台（可多选；停用渠道不可选）</div><div id="batch-platforms" class="batch-chips"></div></div>' +
+        '</div>' +
+        '<label class="batch-check"><input type="checkbox" id="batch-split" checked> 多篇时把所选问题按组合轮流分配（不勾选 = 每篇都回应同一组问题）</label>' +
+        '<div class="row" style="margin-top:8px;align-items:center">' +
+          '<span class="muted small grow" id="batch-preview"></span>' +
+          '<button class="btn btn-primary" id="btn-generate-batch">批量生成</button>' +
+        '</div>' +
+        '<div id="batch-live" class="job-live hidden"></div>' +
+      '</section>' +
       '<section class="card" id="content-strategy-card"><div class="cat-head"><h3>GEO 策略上下文 · AI 竞品 / 引用 / 公开信息缺口 / 资料补充任务</h3></div><div class="muted small">加载中…</div></section>' +
       '<section>' +
         '<div class="section-head"><h2>文章与审核队列</h2><span class="muted small">共 ' + articles.length + ' 篇' +
@@ -1561,6 +1576,11 @@
     loadPlatformRecommend();
     loadStudioQuestions();
     loadContentStrategy(CONTENT_FORM.productId);
+    renderBatchStudio(personas, platforms);
+    if (BATCH_LAST_HTML) {
+      const bl = $('#batch-live');
+      if (bl) { bl.classList.remove('hidden'); bl.innerHTML = BATCH_LAST_HTML; }
+    }
 
     $('#cf-product').addEventListener('change', (e) => {
       CONTENT_FORM.productId = e.target.value;
@@ -1615,7 +1635,124 @@
       } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '生成并提交审核'; }
     });
 
+    const bsplit = $('#batch-split');
+    if (bsplit) bsplit.addEventListener('change', () => { updateBatchPreview(); });
+    const bbtn = $('#btn-generate-batch');
+    if (bbtn) bbtn.addEventListener('click', async () => {
+      const pid = CONTENT_FORM.productId;
+      if (!pid) return toast('请先选择商品', 'warn');
+      const psel = $$('#batch-personas input:checked').map((i) => i.dataset.bkey);
+      const plsel = $$('#batch-platforms input:checked').map((i) => i.dataset.bkey);
+      if (!psel.length || !plsel.length) return toast('请至少勾选一个人群和一个平台', 'warn');
+      if (psel.length * plsel.length > 12) return toast('单次批量上限 12 篇：当前 ' + (psel.length * plsel.length) + ' 篇，请减少勾选', 'warn');
+      const ids = Object.keys(CONTENT_FORM.selected).filter((k) => CONTENT_FORM.selected[k]).map(Number);
+      const keyIds = (CONTENT_FORM.questions || []).filter((q) => q.is_key).map((q) => q.id);
+      const useIds = (CONTENT_FORM.customizedQuestions && ids.length) ? ids : keyIds;
+      bbtn.disabled = true; bbtn.textContent = '批量排队中…';
+      BATCH_LAST_HTML = '';
+      try {
+        const r = await api('/products/' + pid + '/content/generate-batch', { method: 'POST', body: {
+          personas: psel,
+          platforms: plsel,
+          question_ids: useIds,
+          split_questions: !!($('#batch-split') && $('#batch-split').checked),
+          extra: ((($('#cf-extra') && $('#cf-extra').value) || '').trim()),
+          custom_persona: '',
+        } });
+        toast('已排队 ' + r.total + ' 篇（批次 ' + r.batch_id + '），每篇独立生成并进入待人工审核');
+        pollBatchJobs(r);
+      } catch (e) { toast(e.message, 'err'); bbtn.disabled = false; bbtn.textContent = '批量生成'; }
+    });
+
     bindArticleActions(articles);
+  }
+
+  /* ---------------- 批量生成（v0.7.2：一次产出多篇） ---------------- */
+  function batchSelectedCounts() {
+    const pn = $$('#batch-personas input:checked').length;
+    const pln = $$('#batch-platforms input:checked').length;
+    return { pn: pn, pln: pln };
+  }
+
+  function updateBatchPreview() {
+    const el = $('#batch-preview');
+    if (!el) return;
+    const c = batchSelectedCounts();
+    const n = c.pn * c.pln;
+    let extra = '';
+    if (n > 12) extra = ' <span class="delta-down">超过单次上限 12 篇，请减少勾选</span>';
+    else if (n > 0) extra = '（' + c.pn + ' 人群 × ' + c.pln + ' 平台；每篇独立生成 → 待人工审核）';
+    el.innerHTML = '将生成 <b>' + n + '</b> 篇' + extra;
+  }
+
+  function renderBatchStudio(personas, platforms) {
+    if (!BATCH_FORM.personas) {
+      BATCH_FORM.personas = {};
+      ['value_buyer', 'student', 'senior'].forEach((k) => { BATCH_FORM.personas[k] = true; });
+    }
+    if (!BATCH_FORM.platforms) {
+      BATCH_FORM.platforms = {};
+      ['zhihu', 'toutiao', 'smzdm'].forEach((k) => { BATCH_FORM.platforms[k] = true; });
+    }
+    const pbox = $('#batch-personas');
+    const plbox = $('#batch-platforms');
+    if (pbox) {
+      pbox.innerHTML = personas.map((p) =>
+        '<label class="batch-chip' + (BATCH_FORM.personas[p.key] ? ' on' : '') + '"><input type="checkbox" data-bkey="' + esc(p.key) + '"' + (BATCH_FORM.personas[p.key] ? ' checked' : '') + '>' + esc(p.name) + '</label>').join('');
+      $$('input', pbox).forEach((inp) => inp.addEventListener('change', () => {
+        BATCH_FORM.personas[inp.dataset.bkey] = inp.checked;
+        inp.parentElement.classList.toggle('on', inp.checked);
+        updateBatchPreview();
+      }));
+    }
+    if (plbox) {
+      plbox.innerHTML = platforms.map((p) => {
+        const dis = !!PUBLISH_DISABLED[p.key];
+        const on = !dis && !!BATCH_FORM.platforms[p.key];
+        return '<label class="batch-chip' + (on ? ' on' : '') + (dis ? ' dis' : '') + '" title="' + (dis ? esc(PUBLISH_DISABLED[p.key] || '已停用') : '') + '"><input type="checkbox" data-bkey="' + esc(p.key) + '"' + (on ? ' checked' : '') + (dis ? ' disabled' : '') + '>' + esc(p.name) + (dis ? '（停用）' : '') + '</label>';
+      }).join('');
+      $$('input', plbox).forEach((inp) => inp.addEventListener('change', () => {
+        BATCH_FORM.platforms[inp.dataset.bkey] = inp.checked;
+        inp.parentElement.classList.toggle('on', inp.checked);
+        updateBatchPreview();
+      }));
+    }
+    updateBatchPreview();
+  }
+
+  async function pollBatchJobs(batch) {
+    const box = $('#batch-live');
+    const btn = $('#btn-generate-batch');
+    const jobs = batch.jobs || [];
+    const label = (s) => ({ pending: '排队中', running: '生成中', success: '已完成', failed: '失败', error: '失败' }[s] || s);
+    const started = Date.now();
+    if (box) box.classList.remove('hidden');
+    while (Date.now() - started < 20 * 60 * 1000) {
+      let states = [];
+      try {
+        states = await Promise.all(jobs.map((j) => api('/jobs/' + j.job_id).catch(() => ({ status: 'failed', log: '查询失败' }))));
+      } catch (e) { break; }
+      const rows = jobs.map((j, i) => {
+        const st = states[i] || {};
+        const sq = (j.question_ids || []).join(',') || '重点问题';
+        return '<tr><td>#' + j.job_id + '</td><td>' + esc(j.persona_label || j.persona) + '</td><td>' + esc(j.platform_label || j.platform) + '</td><td class="small">' + esc(sq) + '</td><td><span class="badge job-' + esc(st.status || 'pending') + '">' + esc(label(st.status || 'pending')) + '</span></td></tr>';
+      }).join('');
+      const doneN = states.filter((s) => ['success', 'failed', 'error'].includes((s || {}).status)).length;
+      const html = '<div class="job-live-head"><span class="badge job-running">批量任务 ' + esc(batch.batch_id) + '</span><span class="muted small">已完成 ' + doneN + ' / ' + jobs.length + ' 篇（每篇完成后自动进入待人工审核）</span></div>' +
+        '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>任务</th><th>人群</th><th>平台</th><th>问题 ID</th><th>状态</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+      BATCH_LAST_HTML = html;
+      if (box) box.innerHTML = html;
+      if (doneN >= jobs.length) {
+        if (btn) { btn.disabled = false; btn.textContent = '批量生成'; }
+        const ok = states.filter((s) => (s || {}).status === 'success').length;
+        toast('批量生成完成：成功 ' + ok + ' / ' + jobs.length + ' 篇');
+        setTimeout(() => { try { render(); } catch (e) {} }, 600);
+        return;
+      }
+      await new Promise((res) => setTimeout(res, 5000));
+    }
+    if (btn) { btn.disabled = false; btn.textContent = '批量生成'; }
+    toast('批量任务仍在后台执行，稍后刷新页面查看结果', 'warn');
   }
 
   /* ---------------- 发布中心（模块六：发布主Agent → 浏览器发布子Agent） ---------------- */

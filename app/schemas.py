@@ -103,6 +103,18 @@ class ContentGenerateRequest(BaseModel):
     custom_persona: str = ""
 
 
+class ContentBatchGenerateRequest(BaseModel):
+    """批量内容生成（v0.7.2）：按「人群 × 平台」矩阵一次性排队生成多篇（每篇仍独立走完整 Agent 链路 + 事实核验 + 待人工审核）。"""
+    personas: Optional[list[str]] = None          # 留空默认 ["value_buyer", "student", "senior"]
+    platforms: Optional[list[str]] = None         # 留空默认全部可用发布平台（排除已停用渠道）
+    combos: Optional[list[dict]] = None           # 显式组合 [{"persona": "student", "platform": "zhihu"}]
+    question_ids: Optional[list[int]] = None      # 留空 = 各篇默认回应重点问题（orchestrator 原逻辑）
+    split_questions: bool = True                  # 多篇时把所选问题按组合轮流分配，避免每篇都写同一组
+    extra: str = ""
+    custom_persona: str = ""
+    max_articles: int = 12                        # 单次批量上限（1~12）
+
+
 class ContentUpdate(BaseModel):
     title: Optional[str] = None
     body: Optional[str] = None

@@ -117,6 +117,7 @@ def info():
         "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
                       "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",
                       "/api/content/review-queue", "/api/content/skills", "/api/content/recommend",
+                      "/api/products/{id}/content/generate-batch",
                       "/api/publish/tasks", "/api/publish/summary", "/api/stats",
                       "/api/effect/overview", "/api/effect/monitor",
                       "/api/products/{id}/content-strategy", "/api/products/{id}/gap-tasks",
@@ -1259,6 +1260,142 @@ def generate_content(
         "orchestrator": skills.ORCHESTRATOR,
         "subagents": [a["name"] for a in skills.AGENTS],
         "human_review_required": True,
+    }
+
+
+BATCH_DEFAULT_PERSONAS = ["value_buyer", "student", "senior"]
+BATCH_DEFAULT_PLATFORMS = ["zhihu", "toutiao", "smzdm"]   # 图文主力平台；其余可用平台由用户主动勾选
+
+
+def _batch_default_platforms():
+    return [k for k in BATCH_DEFAULT_PLATFORMS
+            if k in templates.PLATFORM_MAP and k in publish_orchestrator.PUBLISH_PLAYBOOKS
+            and not publish_orchestrator.platform_disabled_reason(k)]
+
+
+def _run_batch_jobs(job_ids: list):
+    """批量生成后台执行器：PostgreSQL 下并发（各 job 独立 Session）；SQLite（测试）顺序执行避免写锁。"""
+    from concurrent.futures import ThreadPoolExecutor
+    if len(job_ids) <= 1 or str(engine.url).startswith("sqlite"):
+        for jid in job_ids:
+            orchestrator.run_content_job(jid)
+        return
+    workers = max(1, min(int(os.getenv("CONTENT_BATCH_WORKERS", "3")), len(job_ids)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(orchestrator.run_content_job, job_ids))
+
+
+@app.post("/api/products/{pid}/content/generate-batch", status_code=201)
+def generate_content_batch(
+    pid: int, body: schemas.ContentBatchGenerateRequest, background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+):
+    """批量内容生成（一次生成多篇）：按「人群 × 平台」矩阵排队，每篇独立走完整 Agent 链路 + 事实核验 + 待人工审核。"""
+    p = _get_product_or_404(db, pid)
+    if not any((x.category or "") != "基础信息" for x in p.params):
+        raise HTTPException(400, "商品知识库只有基础信息，请先补充技术参数 / 功能等参数再生成文章")
+    verified_nonbasic = [x for x in p.params
+                         if bool(x.verified) and (x.verify_status or "") != "conflict"
+                         and (x.category or "") != "基础信息"]
+    if not verified_nonbasic:
+        raise HTTPException(400, "知识库还没有已核验的非基础参数：正式内容生成只能使用已核验的商品事实，请先在商品详情页人工核验参数")
+    custom = (body.custom_persona or "").strip()
+    limit = max(1, min(12, int(body.max_articles or 12)))
+
+    pairs = []
+    if body.combos:
+        for c in body.combos:
+            if not isinstance(c, dict):
+                raise HTTPException(400, "combos 必须是 [{persona, platform}] 列表")
+            pairs.append((str(c.get("persona") or "general").strip(), str(c.get("platform") or "").strip()))
+    else:
+        personas = [str(x).strip() for x in (body.personas if body.personas is not None else BATCH_DEFAULT_PERSONAS)
+                    if str(x).strip()]
+        platforms = ([str(x).strip() for x in body.platforms if str(x).strip()]
+                     if body.platforms is not None else _batch_default_platforms())
+        if not personas:
+            raise HTTPException(400, "至少选择一个人群")
+        if not platforms:
+            raise HTTPException(400, "至少选择一个平台")
+        pairs = [(ps, pf) for ps in personas for pf in platforms]
+
+    seen, combos = set(), []
+    for persona, platform in pairs:
+        if persona == "custom":
+            if not custom:
+                raise HTTPException(400, "自定义人群请填写 custom_persona 描述")
+            plabel = custom[:40]
+        elif persona in templates.PERSONA_MAP:
+            plabel = templates.PERSONA_MAP[persona]["name"]
+        else:
+            raise HTTPException(400, f"persona 仅支持：{'/'.join(templates.PERSONA_MAP)} / custom")
+        if platform:
+            if platform not in templates.PLATFORM_MAP:
+                raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+            disabled_reason = publish_orchestrator.platform_disabled_reason(platform)
+            if disabled_reason:
+                raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」已停用发布：{disabled_reason}")
+        key = (persona, platform)
+        if key in seen:
+            continue
+        seen.add(key)
+        combos.append((persona, platform, plabel))
+    if not combos:
+        raise HTTPException(400, "没有可生成的组合（人群/平台为空）")
+    if len(combos) > limit:
+        raise HTTPException(400, f"批量生成上限 {limit} 篇，本次组合 {len(combos)} 个：请减少人群/平台或调低 max_articles")
+
+    qids = []
+    for x in (body.question_ids or []):
+        try:
+            qids.append(int(x))
+        except Exception:
+            continue
+    qids = list(dict.fromkeys(qids))
+    if qids and body.split_questions and len(combos) > 1:
+        assignments = [(qids[i::len(combos)] or [qids[i % len(qids)]]) for i in range(len(combos))]
+    else:
+        assignments = [list(qids) for _ in combos]
+
+    signals = geo_strategy.platform_signals(db, p.id)
+    batch_id = "b" + uuid.uuid4().hex[:10]
+    total = len(combos)
+    jobs_out = []
+    for idx, ((persona, platform, plabel), q) in enumerate(zip(combos, assignments), 1):
+        platform_auto = False
+        resolved_platform = platform
+        if platform:
+            plat_label = templates.PLATFORM_MAP[platform]["name"]
+        else:
+            rec = content_writer.recommend_platforms(persona, custom, signals=signals)
+            recs = rec.get("recommendations") or []
+            enabled = [r for r in recs if not r.get("disabled")]
+            top = (rec.get("top") if rec.get("top") and not rec.get("top").get("disabled")
+                   else (enabled[0] if enabled else (rec.get("top") or {})))
+            resolved_platform = top.get("key") or "zhihu"
+            plat_label = templates.PLATFORM_MAP.get(resolved_platform, {}).get("name", resolved_platform) + "（自动匹配）"
+            platform_auto = True
+        opts = {"persona": persona, "custom_persona": custom, "platform": platform,
+                "question_ids": q, "extra": (body.extra or "").strip()[:500], "batch_id": batch_id}
+        job = CollectionJob(
+            product_id=p.id, input_type="content_writing",
+            input_value=json.dumps(opts, ensure_ascii=False),
+            input_summary=f"批量内容生成[{batch_id}] {idx}/{total}：{p.name} × {plabel} → {plat_label}"[:500],
+            status="pending",
+        )
+        db.add(job)
+        db.flush()
+        jobs_out.append({"job_id": job.id, "persona": persona, "persona_label": plabel,
+                         "platform": resolved_platform, "platform_label": plat_label,
+                         "platform_auto": platform_auto, "question_ids": q})
+    db.commit()
+    background_tasks.add_task(_run_batch_jobs, [j["job_id"] for j in jobs_out])
+    return {
+        "batch_id": batch_id, "total": total, "max_articles": limit,
+        "split_questions": bool(qids and body.split_questions and len(combos) > 1),
+        "question_ids": qids, "jobs": jobs_out,
+        "note": f"已排队 {total} 篇（批次 {batch_id}）：每篇独立走完整 Agent 链路 + 结构化事实核验 → 待人工审核；"
+                f"question_ids 为空表示各篇默认回应重点问题",
     }
 
 
