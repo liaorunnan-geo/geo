@@ -522,7 +522,8 @@ INTERNAL_TERMS = ["知识库", "六类模板", "模块二", "模块三"]
 _NEG_WORDS = ("没有", "没写", "不含", "不支持", "不具备", "不带", "缺少", "并无", "无此",
               "未提供", "未配", "未标注", "未体现", "未注明", "未说明", "未写明", "未提及", "未提到", "未搭载",
               "不是", "并非", "而非", "别指望", "暂无", "不提供", "不适合", "无需", "不需要",
-              "如需", "如需要", "若需", "如果需", "是否支持", "是否具备", "确认是否", "建议向",
+              "如需", "如需要", "若需", "如果需", "是否", "确认是否", "建议向",
+              "缺失", "缺项", "未公开", "未知", "待确认", "需确认", "向客服", "问客服", "联系客服", "咨询",
               "非最低", "非实测", "非实验室", "非官方")
 
 FEE_CONTEXT = ("电费", "电价", "度电", "耗电", "用电", "每晚", "一晚", "整晚", "一晚", "一年", "夏天", "冬天",
@@ -565,6 +566,9 @@ def _claim_asserted(text: str, claim: str) -> bool:
         for sep in ("。", "！", "？", "\n", "；", ";"):
             if sep in after:
                 after = after.split(sep, 1)[0]
+        if re.search(r"(?:传统|普通|一般|其他|其它|竞品|同类|市面上?)[的类]?$", before.rstrip()):
+            idx = i + len(needle)   # 「优于传统交流电机」是品类对比，不是本品宣称
+            continue
         negated = (any(w in before for w in _NEG_WORDS) or any(
             w in after for w in _NEG_WORDS + ("无缘", "不在此列", "不包含")
         ) or before.rstrip().endswith(("无", "没", "没有", "未配", "不配", "非", "不")))
@@ -691,6 +695,9 @@ def validate_article(product, article: dict, questions) -> dict:
         sentence = factlib.sentence_around(text, claim["start"], claim["end"])
         local = _clause_around(text, claim["start"], claim["end"])
         unit = claim["unit"]
+        if re.search(r"不(?:假设|要求|依赖|认为|等于|代表|意味着|构成|以)|并非|不是|不代表|不视为", local):
+            note(f"「{claim['match']}」处于否定/假设语境（如「不假设 ≤30 dB」，不作为商品事实声明）")
+            continue
         if unit == "元":
             # 1a 电费/换算推导 → notes（非商品事实）
             if any(w in sentence for w in FEE_CONTEXT):
@@ -761,7 +768,10 @@ def validate_article(product, article: dict, questions) -> dict:
             pass  # 噪声保留全部条件：档位 + 距离
         elif fam in ("power", "airflow"):
             # 功率/风量只认档位条件；不受同句「1米距离」串扰
-            cond_hint = "；".join(t for t in (cond_hint or "").split("；") if t and not t.startswith("距离"))
+            if re.search(r"最大档|最大风量|最大功率|最大风速|最高档", local):
+                cond_hint = "最大档"   # 「9档调节和 15 m³/min 最大风量」：最大风量=最大档，不被同句 9档 串扰
+            else:
+                cond_hint = "；".join(t for t in (cond_hint or "").split("；") if t and not t.startswith("距离"))
         else:
             # 尺寸/重量/定时/档位等家族没有「测试条件」语义（如「四档机械定时」不是 6 小时的测试条件）
             cond_hint = ""
@@ -864,6 +874,9 @@ def validate_article(product, article: dict, questions) -> dict:
             if val and (val_sig == fact_sig or _norm_text(val) == _norm_text(fact.get("value", ""))):
                 matched_fact = fact
                 break
+            if val and len(_norm_text(val)) >= 4 and _norm_text(val) in _norm_text(fact.get("value", "")):
+                matched_fact = fact   # 事实清单摘录是已核验参数值的子串（如「机身带提手」⊂「机身带提手，净重 1.2 kg」）
+                break
             if not val:
                 matched_fact = fact
                 break
@@ -930,7 +943,24 @@ def compliance_scan(product, raw: dict, check: dict, questions) -> dict:
     if ad_hits:
         issues.append({"level": "warn", "item": "广告法极限词",
                        "detail": "命中绝对化/违禁表述：" + "、".join(ad_hits[:8]) + "；建议改为客观表述"})
-    plat_hits = [p for p in PLATFORM_RISK_PHRASES if p.lower() in text.lower()]
+    plat_hits = []
+    _tl = text.lower()
+    for p in PLATFORM_RISK_PHRASES:
+        if p.lower() not in _tl:
+            continue
+        if p == "代购":
+            idx = _tl.find(p)
+            hit = False
+            while idx >= 0:
+                pre = _tl[max(0, idx - 4):idx]
+                if not re.search(r"(子女|父母|爸妈|老人|长辈|家人|儿子|女儿|家里|给|帮|替)", pre):
+                    hit = True
+                    break   # 「子女代购 / 给父母代购」是家庭场景，不等同代购服务
+                idx = _tl.find(p, idx + 1)
+            if hit:
+                plat_hits.append(p)
+        else:
+            plat_hits.append(p)
     if plat_hits:
         issues.append({"level": "warn", "item": "平台引流/敏感词",
                        "detail": "命中：" + "、".join(plat_hits[:8]) + "；请确认是否符合目标平台规则"})

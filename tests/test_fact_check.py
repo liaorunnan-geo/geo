@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """三、结构化事实核验回归测试（content_writer.validate_article）。"""
+import json
 from app.agent import content_writer
 from app.models import Product, ProductParam
 
@@ -238,3 +239,66 @@ def test_friend_laishuo_not_flagged_as_testimonial():
     assert not any(("室友" in w or "他人评价" in w or "证言" in w) for w in res["warnings"])
     res2 = _check({"title": "美的AB12", "body": "额定功率15W。室友说这风扇很安静。"})
     assert any(("室友" in w or "证言" in w) for w in res2["warnings"])
+
+
+# ---------- v0.7.2 批量生成实测暴露的核验误报回归 ----------
+
+def _batch_like_params():
+    return [
+        {"key": "售价", "value": "219", "unit": "元"},
+        {"key": "噪声", "value": "24", "unit": "dB", "test_conditions": "一档，距风扇1米处"},
+        {"key": "噪声", "value": "56", "unit": "dB", "test_conditions": "最大档，距风扇1米处"},
+        {"key": "功率", "value": "3", "unit": "W", "test_conditions": "一档"},
+        {"key": "功率", "value": "18", "unit": "W", "test_conditions": "最大档"},
+        {"key": "风量", "value": "15", "unit": "m³/min", "test_conditions": "最大档"},
+        {"key": "尺寸", "value": "230×230×320", "unit": "mm"},
+        {"key": "风速档位", "value": "9", "unit": "档"},
+        {"key": "便携", "value": "机身带提手，净重 1.2 kg", "category": "核心卖点"},
+        {"key": "电机类型", "value": "直流无刷电机", "category": "技术参数"},
+    ]
+
+
+def test_feature_claim_missing_context_and_category_comparison_not_flagged():
+    """「未标注能效等级 / 缺失项：能效等级」等否定/缺失语境，以及「优于传统交流电机」品类对比，不算宣称；正面宣称仍拦截。"""
+    body = ("官方参数未标注能效等级，建议向客服确认是否具备一级能效；缺失项：能效等级、第三方分贝验证。"
+            "直流无刷电机更省电，优于传统交流电机。")
+    res = _check({"title": "美的AB12参数解读", "body": body}, params=_batch_like_params())
+    assert res["passed"] is True, res["errors"]
+    bad = _check({"title": "美的AB12参数解读", "body": "本机支持一级能效，采用交流电机。"}, params=_batch_like_params())
+    assert bad["passed"] is False
+    errs = "；".join(bad["errors"])
+    assert "一级能效" in errs and "交流电机" in errs
+
+
+def test_hypothetical_threshold_negation_skipped():
+    """「不假设 ≤30 dB 才算静音」是否定/假设语境，30 dB 不作为商品参数声明（记 note）。"""
+    res = _check({"title": "美的AB12", "body": "不假设「≤30 dB 才算静音」，本品一档噪声 24 dB(A)（一档，距风扇1米处）。"},
+                 params=_batch_like_params())
+    assert res["passed"] is True, res["errors"]
+    assert any("30 dB" in n for n in res["notes"])
+
+
+def test_dimension_components_max_airflow_condition_and_factlist_substring():
+    """尺寸分量（230 mm 底座 + 320 mm 高度）可核验；「9档…和 15 m³/min 最大风量」条件=最大档；事实清单值子串可绑定。"""
+    body = ("• 空间友好：230 mm 见方底座 + 320 mm 高度。\n"
+            "9 档精细调节和 15 m³/min 最大风量。\n"
+            "• 便携设计：机身带提手。")
+    raw = {"title": "美的AB12", "body": body, "facts_used": [{"key": "便携设计", "value": "机身带提手"}]}
+    res = _check(raw, params=_batch_like_params())
+    assert res["passed"] is True, res["errors"]
+    air = [v for v in res["verified_claims"] if v["key"] == "风量"]
+    assert air and air[0]["test_conditions"] == "最大档"
+    assert any(f["key"] == "便携设计" and f["verified"] for f in res["facts_used"])
+
+
+def test_compliance_family_daigou_is_not_platform_risk():
+    """「子女代购 / 给父母代购」是家庭购买场景，不算平台引流的「代购」；提供代购服务仍命中。"""
+    p = _product(_batch_like_params())
+    art = {"title": "中老年适用分析", "summary": "", "body": "机身轻便，适合中老年自用或子女代购。"}
+    res = content_writer.validate_article(p, art, [_Q()])
+    comp = content_writer.compliance_scan(p, art, res, [_Q()])
+    assert not any("代购" in json.dumps(i, ensure_ascii=False) for i in comp.get("issues", []))
+    art2 = {"title": "x", "summary": "", "body": "需要代购服务请联系我。"}
+    res2 = content_writer.validate_article(p, art2, [_Q()])
+    comp2 = content_writer.compliance_scan(p, art2, res2, [_Q()])
+    assert any("代购" in json.dumps(i, ensure_ascii=False) for i in comp2.get("issues", []))

@@ -117,7 +117,7 @@ def info():
         "endpoints": ["/", "/health", "/api/meta", "/api/products", "/api/collect", "/api/jobs",
                       "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",
                       "/api/content/review-queue", "/api/content/skills", "/api/content/recommend",
-                      "/api/products/{id}/content/generate-batch",
+                      "/api/products/{id}/content/generate-batch", "/api/content/articles/{id}/recheck",
                       "/api/publish/tasks", "/api/publish/summary", "/api/stats",
                       "/api/effect/overview", "/api/effect/monitor",
                       "/api/products/{id}/content-strategy", "/api/products/{id}/gap-tasks",
@@ -1496,6 +1496,18 @@ def update_article(aid: int, body: schemas.ContentUpdate, db: Session = Depends(
         _cancel_article_publications(
             db, a.id, ("queued", "draft_saved"),
             f"文章已修改至 v{a.version} 并重新进入人工审核，原发布任务失效", now_c)
+    db.commit()
+    db.refresh(a)
+    p = db.get(Product, a.product_id)
+    return article_dict(a, p.name if p else "")
+
+
+@app.post("/api/content/articles/{aid}/recheck")
+def recheck_article(aid: int, db: Session = Depends(get_db)):
+    """只重新执行「结构化事实核验 + 合规审核」并刷新结果（不改文章版本、不改审核状态）；规则更新后用于刷新历史文章的核验记录。"""
+    a = _get_article_or_404(db, aid)
+    meta = _j(a.meta_json, {})
+    _recompute_article_checks(db, a, facts_used=meta.get("facts_used") or [])
     db.commit()
     db.refresh(a)
     p = db.get(Product, a.product_id)

@@ -408,11 +408,11 @@ def match_claim_to_facts(claim: dict, facts: list, require_condition: bool = Tru
                     matched.append(f)
                     break
             else:
-                if _close(n.get("base"), claim.get("base")) and (n.get("num") == claim.get("num") or True):
-                    # 同 family 换算后相等即可（如 240cm == 2400mm）
-                    if claim.get("num") is not None and _close(n.get("base"), claim.get("base")):
-                        matched.append(f)
-                        break
+                # 同 family 换算后相等即可（如 240cm == 2400mm）；三维尺寸/多值/范围事实按各分量匹配
+                fbases = n.get("bases") or ([n.get("base")] if n.get("base") is not None else [])
+                if claim.get("num") is not None and any(_close(b, claim.get("base")) for b in fbases):
+                    matched.append(f)
+                    break
     return matched
 
 

@@ -125,3 +125,20 @@ def test_batch_generate_requires_verified_params(client):
     pid = r.json()["id"]
     r2 = client.post(f"/api/products/{pid}/content/generate-batch", json={"personas": ["student"], "platforms": ["zhihu"]})
     assert r2.status_code == 400 and ("核验" in r2.json()["detail"] or "基础信息" in r2.json()["detail"])
+
+
+def test_recheck_endpoint_refreshes_fact_check_without_version_bump(client):
+    """recheck：只重跑事实核验/合规审核并刷新结果，不改版本号与审核状态。"""
+    p = make_verified_product(client, name="批量测试风扇5")
+    pid = p["id"]
+    _add_questions(client, pid, 1)
+    r = client.post(f"/api/products/{pid}/content/generate-batch", json={
+        "combos": [{"persona": "student", "platform": "zhihu"}], "question_ids": [], "split_questions": False,
+    })
+    assert r.status_code == 201, r.text
+    art = client.get(f"/api/content/articles?product_id={pid}").json()[0]
+    rr = client.post(f"/api/content/articles/{art['id']}/recheck")
+    assert rr.status_code == 200, rr.text
+    d = rr.json()
+    assert d["version"] == 1 and d["status"] == "pending_review"
+    assert d["fact_check"]["passed"] is True
