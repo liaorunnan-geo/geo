@@ -1,0 +1,111 @@
+{
+  "batch_id": "b66e70d544c",
+  "total": 8,
+  "max_articles": 12,
+  "split_questions": true,
+  "question_ids": [
+    130,
+    131,
+    132,
+    134,
+    135,
+    138,
+    162,
+    154,
+    155,
+    156
+  ],
+  "jobs": [
+    {
+      "job_id": 41,
+      "persona": "student",
+      "persona_label": "学生党",
+      "platform": "zhihu",
+      "platform_label": "知乎",
+      "platform_auto": false,
+      "question_ids": [
+        130,
+        155
+      ]
+    },
+    {
+      "job_id": 42,
+      "persona": "student",
+      "persona_label": "学生党",
+      "platform": "toutiao",
+      "platform_label": "今日头条",
+      "platform_auto": false,
+      "question_ids": [
+        131,
+        156
+      ]
+    },
+    {
+      "job_id": 43,
+      "persona": "student",
+      "persona_label": "学生党",
+      "platform": "smzdm",
+      "platform_label": "什么值得买",
+      "platform_auto": false,
+      "question_ids": [
+        132
+      ]
+    },
+    {
+      "job_id": 44,
+      "persona": "value_buyer",
+      "persona_label": "性价比 / 参数党",
+      "platform": "toutiao",
+      "platform_label": "今日头条",
+      "platform_auto": false,
+      "question_ids": [
+        134
+      ]
+    },
+    {
+      "job_id": 45,
+      "persona": "value_buyer",
+      "persona_label": "性价比 / 参数党",
+      "platform": "smzdm",
+      "platform_label": "什么值得买",
+      "platform_auto": false,
+      "question_ids": [
+        135
+      ]
+    },
+    {
+      "job_id": 46,
+      "persona": "general",
+      "persona_label": "大众家庭用户",
+      "platform": "zhihu",
+      "platform_label": "知乎",
+      "platform_auto": false,
+      "question_ids": [
+        138
+      ]
+    },
+    {
+      "job_id": 47,
+      "persona": "general",
+      "persona_label": "大众家庭用户",
+      "platform": "smzdm",
+      "platform_label": "什么值得买",
+      "platform_auto": false,
+      "question_ids": [
+        162
+      ]
+    },
+    {
+      "job_id": 48,
+      "persona": "senior",
+      "persona_label": "中老年用户",
+      "platform": "zhihu",
+      "platform_label": "知乎",
+      "platform_auto": false,
+      "question_ids": [
+        154
+      ]
+    }
+  ],
+  "note": "已排队 8 篇（批次 b66e70d544c）：每篇独立走完整 Agent 链路 + 结构化事实核验 → 待人工审核；question_ids 为空表示各篇默认回应重点问题"
+}
