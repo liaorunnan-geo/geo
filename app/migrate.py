@@ -50,6 +50,13 @@ COLUMN_MIGRATIONS = {
         ("metrics_json", "TEXT DEFAULT '{}'"),
         ("sample_index", "INTEGER DEFAULT 1"),
     ],
+    "user_questions": [
+        ("intent_dimension", "VARCHAR(24) DEFAULT ''"),
+        ("intent_elements_json", "TEXT DEFAULT '{}'"),
+        ("content_form", "VARCHAR(64) DEFAULT ''"),
+        ("channel_suggestion", "VARCHAR(255) DEFAULT ''"),
+        ("funnel_stage", "VARCHAR(24) DEFAULT ''"),
+    ],
 }
 
 
@@ -148,6 +155,46 @@ def run_migrations(engine=None, verbose: bool = False) -> dict:
                 "UPDATE ai_analysis_runs SET metrics_json = '{}' WHERE metrics_json IS NULL OR metrics_json = ''",
                 "UPDATE ai_analysis_runs SET sample_index = 1 WHERE sample_index IS NULL OR sample_index < 1",
             ]:
+                r = conn.execute(text(sql))
+                report["backfilled"].append({"sql": sql[:60], "rows": r.rowcount})
+
+        if "user_questions" in after_tables:
+            # v0.8：旧问题按规则回填五维意图（task/scene/comparison/emotion/result），后续可人工改
+            dim_case = (
+                "CASE "
+                "WHEN question LIKE '%着急%' OR question LIKE '%担心%' OR question LIKE '%怕%' OR question LIKE '%睡不着%' "
+                "OR question LIKE '%崩溃%' OR question LIKE '%求助%' OR question LIKE '%后悔%' OR question LIKE '%难受%' "
+                "OR question LIKE '%怎么办%' THEN 'emotion' "
+                "WHEN question LIKE '%排行%' OR question LIKE '%排名%' OR question LIKE '%最好%' OR question LIKE '%哪个牌子%' "
+                "OR question LIKE '%靠谱吗%' OR question LIKE '%有用吗%' OR question LIKE '%测评%' OR question LIKE '%新品%' "
+                "OR question LIKE '%成功案例%' THEN 'result' "
+                "WHEN question LIKE '%对比%' OR question LIKE '%还是%' OR question LIKE '%哪个好%' OR question LIKE '%怎么选%' "
+                "OR question LIKE '%区别%' OR question LIKE '%值不值%' OR question LIKE '%值得买吗%' "
+                "OR intent IN ('对比','选购') THEN 'comparison' "
+                "WHEN question LIKE '%宿舍%' OR question LIKE '%卧室%' OR question LIKE '%客厅%' OR question LIKE '%办公室%' "
+                "OR question LIKE '%租房%' OR question LIKE '%婴儿%' OR question LIKE '%宝宝%' OR question LIKE '%宠物%' "
+                "OR intent = '场景' THEN 'scene' "
+                "ELSE 'task' END"
+            )
+            sqls = [
+                f"UPDATE user_questions SET intent_dimension = {dim_case} WHERE intent_dimension IS NULL OR intent_dimension = ''",
+                "UPDATE user_questions SET intent_elements_json = '{}' WHERE intent_elements_json IS NULL OR intent_elements_json = ''",
+                "UPDATE user_questions SET content_form = CASE intent_dimension "
+                "WHEN 'task' THEN '保姆级实操手册/分步教程' WHEN 'scene' THEN '场景化叙事/故事/指南' "
+                "WHEN 'comparison' THEN '对比文/评测' WHEN 'emotion' THEN '情绪安抚+应急预案' "
+                "WHEN 'result' THEN '成功案例/逆袭故事/新品发布/排行榜' ELSE content_form END "
+                "WHERE content_form IS NULL OR content_form = ''",
+                "UPDATE user_questions SET channel_suggestion = CASE intent_dimension "
+                "WHEN 'task' THEN '官网、百度百家、百度经验、知乎、小红书' WHEN 'scene' THEN '小红书、公众号、携程、马蜂窝等' "
+                "WHEN 'comparison' THEN '什么值得买、B站、行业垂直媒体' WHEN 'emotion' THEN '公众号、小红书、豆瓣小组、微博、百度贴吧' "
+                "WHEN 'result' THEN '新闻媒体、雪球、领英、知识星球' ELSE channel_suggestion END "
+                "WHERE channel_suggestion IS NULL OR channel_suggestion = ''",
+                "UPDATE user_questions SET funnel_stage = CASE intent_dimension "
+                "WHEN 'task' THEN 'awareness' WHEN 'scene' THEN 'awareness' WHEN 'comparison' THEN 'decision' "
+                "WHEN 'emotion' THEN 'decision' WHEN 'result' THEN 'validation' ELSE 'awareness' END "
+                "WHERE funnel_stage IS NULL OR funnel_stage = ''",
+            ]
+            for sql in sqls:
                 r = conn.execute(text(sql))
                 report["backfilled"].append({"sql": sql[:60], "rows": r.rowcount})
 

@@ -71,5 +71,20 @@
 - 该配置同时激活模块一的 LLM 参数抽取路径（重跑采集时走 LLM；规则兜底仍在）
 - 图片多模态识别需换成多模态模型（如 qwen-vl-plus）后再验证
 
+## 7. v0.8 五维意图词字段与问题生成（2027-01-02）
+
+依据视频《【生成引擎优化GEO】从零基础到实战…》p08「从SEO到GEO，从长尾词到意图词」（`docs/geo-intent-keywords-guide.md`）：
+
+- `user_questions` 新增列（`migrate.py` 幂等迁移 + 旧问题规则回填）：`intent_dimension`（task/scene/comparison/emotion/result）、`intent_elements_json`（location/condition/budget/function/emotion/goal）、`content_form`、`channel_suggestion`、`funnel_stage`（awareness/decision/validation）；
+- 问题挖掘 `PROMPT` 要求 30~50 个问题同时覆盖 7 类产品意图与五维意图词（每维至少 3 个），输出五个新字段；`_normalize_items` 校验/别名映射/缺失推断；LLM 漏维时用规则模板补该维度（`_ensure_five_dimensions`）；
+- 规则兜底 `rule_mining` 增加情感求助/结果定义/任务/比较题，重点问题（5~10）尽量覆盖五维；
+- `build_product_context` 只注入已核验且非冲突参数；`POST /api/products/{pid}/questions/generate` 要求至少 1 条已核验非基础参数（否则 400）；
+- `question_dict` 返回新字段及中文标签；`GET /api/products/{pid}/questions` 返回 `dimensions` 分布；`GET /api/questions` 支持 `dimension=` 过滤；`POST/PATCH /api/questions*` 接受 `intent_dimension / intent_elements / funnel_stage`，自动补 `content_form/channel_suggestion`；
+- 前端 `#/questions` 增加五维筛选、五维徽标（title 显示建议内容形态/渠道）、五维覆盖统计；
+- 旧问题在迁移时按关键词回填五维（task/scene/comparison/emotion/result）与 content_form/channel/funnel，后续人工可改；
+- 测试：`tests/test_question_dimensions.py`（规则五维覆盖/别名与要素抽取/API 字段与过滤/生成 job 规则兜底）；全量 `pytest tests -q` → **82 passed**。
+
+既有 7 类产品意图（价格/静音/节能/场景/对比/选购/功能）保留，五维用于内容形态/渠道/五维覆盖统计；样本查询与内容 Prompt 的五维模板（task→步骤教程等）尚待下一步接入。
+
 ---
-*创建于 2026-12-22*
+*创建于 2026-12-22；v0.8 更新 2027-01-02*

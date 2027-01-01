@@ -183,5 +183,11 @@
 - **解决**：标题差异闸门只与已通过（approved）文章比对（字符二元组 Jaccard ≥0.75），批量内先通过的一篇成为基准；E-E-A-T 规则下无已核验「证明材料 · 实测数据 / 真实用户评价」时改为阻断错误，历史稿需改标题（如「实测参数解析」→「参数解析」）或补真实测试证据后重新审核。
 - **预防**：审核类闸门的比较范围只覆盖已生效对象（approved），不要把同批待审对象算进去；内容红线升级前先对历史稿跑 `recheck` 盘点受影响范围并准备改稿说明。
 
+### G-031 agent-browser 采国内 AI：输入/发送要分两步、匿名豆包会被 from_logout 拦截、JS 占位符必须全部替换 `[亲历 2027-01-02]`
+- **现象**：豆包输入框是 ProseMirror `contenteditable`，写入文本后发送按钮 `chat_input_send_button` 异步出现；一次 eval 里写入后立刻找按钮返回 `clicked:false`，按 Enter 也没发出；匿名发送被重定向 `https://www.doubao.com/chat/?from_logout=1`，页面仍是首页；另一次 `build_js_send` 报 `ReferenceError: __SEND_TEXTS__ is not defined`（构建 ask JS 时删了 replace 但 JS 里还留着占位符）。
+- **原因**：React/ProseMirror 的输入状态与发送按钮异步；发送按钮需按 `data-testid*=send` 或 aria-label「发送」匹配；豆包匿名只可看页面、发送必须登录；模板字符串多占位符时漏替换会在浏览器里才报错。
+- **解决**：拆成「写输入」与「点发送」两步（写后轮询 0.5s×8 次找发送按钮，找不到再 press Enter）；登录判定加 `from_logout` 与登录 URL；每个 JS 构建函数只保留自己替换的占位符并加测试断言无 `__` 残留；`LoginRequired` 时 headed 模式提示人工登录后重试，不绕过验证码。
+- **预防**：agent-browser 自动化必须先用真实登录态做一次 `--repeats 1 --limit-questions 1` 验收；输入/发送/抽取分步可调试；不要把「页面能打开 + 输入框存在」当作能采样；不要假设所有引擎都能匿名对话。
+
 ---
 *持续更新。每次踩坑当场记录。*

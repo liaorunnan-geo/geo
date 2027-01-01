@@ -14,7 +14,8 @@
   const JOB_LABEL = { pending: '排队中', running: '采集中', success: '已完成', failed: '失败' };
   const AUDIT_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', reset: '退回草稿' };
   const JOB_TYPE_LABEL = { question_mining: '问题挖掘', url: '商品链接', text: '文本', pdf: 'PDF', excel: 'Excel/CSV', image: '图片', content_writing: '内容生成' };
-  const QQ_FILTER = { intent: '', keyOnly: false };
+  const QQ_FILTER = { intent: '', keyOnly: false, dimension: '' };
+  const INTENT_DIMENSIONS = [['task', '任务'], ['scene', '场景'], ['comparison', '比较与决策'], ['emotion', '情感与求助'], ['result', '结果与定义']];
   const UNIT_HINT = { price: '元' };
   /* 模块四：内容生产（跨页面保留工作台状态） */
   const CONTENT_FILTER = { platform: '', persona: '', status: '' };
@@ -28,6 +29,10 @@
   /* 模块六：发布中心 */
   const PUB_FILTER = { status: '' };
   const PUB_SELECTED = new Set();        // 发布页：勾选批量建任务的已通过文章 id
+  let SOURCE_PRODUCT = '';
+  const SOURCE_TYPES = [['owned', '自有/官方'], ['third_party', '第三方'], ['ugc', 'UGC/平台']];
+  const SOURCE_KINDS = [['official_site', '官网'], ['official_store', '官方旗舰店'], ['spec_page', '参数页/说明书'], ['review', '评测/测评'], ['media', '媒体/新闻'], ['encyclopedia', '百科'], ['qa', '问答/社区'], ['ecommerce', '电商'], ['ugc_platform', 'UGC 平台'], ['other', '其他']];
+  const SOURCE_STATUSES = [['planned', '计划中'], ['contacted', '已联系'], ['published', '已发布'], ['indexed', '已收录'], ['cited', '被 AI 引用']];
   let PUBLISH_DISABLED = {};
   /* 模块七：效果监测 */
   const EFFECT_FILTER = { productId: '', engine: '', questionId: '', channel: '', dateFrom: '', dateTo: '', publicationId: '' };
@@ -116,6 +121,7 @@
     else if (h.indexOf('content') === 0) ctx = { name: 'content' };
     else if (h.indexOf('publish') === 0) ctx = { name: 'publish' };
     else if (h.indexOf('effect') === 0) ctx = { name: 'effect' };
+    else if (h.indexOf('sources') === 0) ctx = { name: 'sources' };
     $$('.nav-item').forEach((a) =>
       a.classList.toggle('active', a.dataset.nav === (ctx.name === 'product' ? 'products' : ctx.name)));
     try {
@@ -126,6 +132,7 @@
       else if (ctx.name === 'content') await viewContent();
       else if (ctx.name === 'publish') await viewPublish();
       else if (ctx.name === 'effect') await viewEffect();
+      else if (ctx.name === 'sources') await viewSources();
       else await viewProducts();
     } catch (e) {
       $('#app').innerHTML = '<div class="empty-card">加载失败：' + esc(e.message) + '</div>';
@@ -694,17 +701,23 @@
     const intents = META.question_intents || [];
     const counts = {};
     all.forEach((q) => { counts[q.intent] = (counts[q.intent] || 0) + 1; });
+    const dimCounts = {};
+    all.forEach((q) => { const d = q.intent_dimension || 'task'; dimCounts[d] = (dimCounts[d] || 0) + 1; });
     const filtered = all.filter((q) =>
-      (!QQ_FILTER.intent || q.intent === QQ_FILTER.intent) && (!QQ_FILTER.keyOnly || q.is_key));
+      (!QQ_FILTER.intent || q.intent === QQ_FILTER.intent) &&
+      (!QQ_FILTER.dimension || (q.intent_dimension || 'task') === QQ_FILTER.dimension) &&
+      (!QQ_FILTER.keyOnly || q.is_key));
     const keyList = filtered.filter((q) => q.is_key);
     const otherList = filtered.filter((q) => !q.is_key);
     const covered = intents.filter((i) => counts[i]).length;
+    const dimCovered = INTENT_DIMENSIONS.filter(([k]) => dimCounts[k]).length;
     const prods = new Set(all.map((q) => q.product_id)).size;
 
     const row = (q) =>
       '<div class="q-item' + (q.is_key ? ' is-key' : '') + '">' +
         '<a class="small qrow-prod" href="#/products/' + q.product_id + '" title="' + esc(q.product_name || '') + '">' + esc(q.product_name || ('#' + q.product_id)) + '</a>' +
         '<span class="q-intent">' + esc(q.intent) + '</span>' +
+        '<span class="q-dim" title="' + esc((q.content_form || '') + ' · 建议渠道：' + (q.channel_suggestion || '')) + '">' + esc(q.intent_dimension_label || q.intent_dimension || '任务') + '</span>' +
         '<span class="q-text">' + esc(q.question) + '</span>' +
         '<span class="q-adv muted small">' + (q.advantage ? '契合：' + esc(q.advantage) : '') + '</span>' +
         '<span class="q-score">' + (q.priority || 0) + '</span>' +
@@ -719,12 +732,16 @@
         '<div class="stat"><div class="stat-num">' + all.length + '</div><div class="stat-label">问题总数</div></div>' +
         '<div class="stat"><div class="stat-num">' + (stats.questions_key || 0) + '</div><div class="stat-label">重点问题（5~10）</div></div>' +
         '<div class="stat"><div class="stat-num">' + covered + '/' + intents.length + '</div><div class="stat-label">覆盖意图</div></div>' +
+        '<div class="stat"><div class="stat-num">' + dimCovered + '/' + INTENT_DIMENSIONS.length + '</div><div class="stat-label">覆盖五维意图词</div></div>' +
         '<div class="stat"><div class="stat-num">' + prods + '</div><div class="stat-label">涉及商品</div></div>' +
       '</section>' +
       '<section class="card">' +
         '<div class="q-filters">' +
           '<select id="qq-intent"><option value="">全部意图（' + all.length + '）</option>' +
             intents.map((i) => '<option value="' + esc(i) + '"' + (QQ_FILTER.intent === i ? ' selected' : '') + '>' + esc(i) + '（' + (counts[i] || 0) + '）</option>').join('') +
+          '</select>' +
+          '<select id="qq-dimension"><option value="">全部五维意图（' + all.length + '）</option>' +
+            INTENT_DIMENSIONS.map(([k, label]) => '<option value="' + k + '"' + (QQ_FILTER.dimension === k ? ' selected' : '') + '>' + label + '（' + (dimCounts[k] || 0) + '）</option>').join('') +
           '</select>' +
           '<label class="q-check"><input type="checkbox" id="qq-keyonly"' + (QQ_FILTER.keyOnly ? ' checked' : '') + '> 仅看重点问题</label>' +
           '<span class="muted small">当前显示 ' + filtered.length + ' 个</span>' +
@@ -735,6 +752,7 @@
           : '<div class="q-empty muted small">' + (all.length ? '当前筛选条件下没有问题' : '问题库还是空的。去「商品知识库」打开一个商品，点「AI 挖掘问题」生成。') + '</div>') +
       '</section>';
     $('#qq-intent').addEventListener('change', (e) => { QQ_FILTER.intent = e.target.value; render(); });
+    $('#qq-dimension').addEventListener('change', (e) => { QQ_FILTER.dimension = e.target.value; render(); });
     $('#qq-keyonly').addEventListener('change', (e) => { QQ_FILTER.keyOnly = e.target.checked; render(); });
   }
 
@@ -769,7 +787,7 @@
         (r.our_mentioned ? '<span class="badge verified">提到目标型号</span>' : '<span class="badge draft">未提目标型号</span>') +
         '<span class="tag-soft">' + (r.phase === 'post' ? '发布后复测' : '基线') + '</span>' +
         '<span class="tag-soft" title="同问题同引擎同阶段的第几次重复采样">第 ' + esc(String(r.sample_index || 1)) + ' 次采样</span>' +
-        '<span class="tag-soft" title="采样来源">' + (r.source === 'api' ? 'API 采样' : (r.source === 'manual' ? '人工录入' : '浏览器采样')) + '</span>' +
+        '<span class="tag-soft" title="采样来源">' + (r.source === 'api' ? 'API 采样' : (r.source === 'manual' ? '人工录入' : (r.source === 'sampler' ? '自动采样' : '浏览器采样'))) + '</span>' +
         (r.question_id ? '<span class="tag-soft">问题 #' + r.question_id + '</span>' : '') +
         '<button class="btn btn-sm btn-del-ai" data-id="' + r.id + '">删除</button>' +
       '</div>' +
@@ -2456,6 +2474,127 @@
         if (box) box.innerHTML = '<span class="art-warn-flag">审计失败：' + esc(e.message) + '</span>';
       } finally { btn.disabled = false; btn.textContent = '开始审计'; }
     });
+  }
+
+  /* ---------------- 信源库（v0.8） ---------------- */
+  async function viewSources() {
+    const prods = await api('/products');
+    if (!prods.length) {
+      $('#app').innerHTML = '<header class="page-head"><div><h1>信源库 · 自有/第三方/UGC</h1>' +
+        '<p class="muted">按「自有官方页 → 第三方权威源 → UGC 平台」管理信源；生成官方页修复包、从 AI 引用发现候选</p></div></header>' +
+        '<div class="empty-card">还没有商品。请先到「商品知识库」创建商品。</div>';
+      return;
+    }
+    if (!SOURCE_PRODUCT || !prods.some((p) => String(p.id) === String(SOURCE_PRODUCT))) SOURCE_PRODUCT = String(prods[0].id);
+    const data = await api('/products/' + SOURCE_PRODUCT + '/sources');
+    const sources = data.sources || [];
+    const summary = data.summary || {};
+    const byType = summary.by_type || {};
+    const byStatus = summary.by_status || {};
+    const prodOpts = prods.map((p) => '<option value="' + p.id + '"' + (String(p.id) === String(SOURCE_PRODUCT) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.name) + '</option>').join('');
+    const typeOpts = SOURCE_TYPES.map(([k, l]) => '<option value="' + k + '">' + esc(l) + '</option>').join('');
+    const kindOpts = SOURCE_KINDS.map(([k, l]) => '<option value="' + k + '">' + esc(l) + '</option>').join('');
+    const sourceRows = sources.length ? sources.map((s) => {
+      const statusOpts = SOURCE_STATUSES.map(([k, l]) => '<option value="' + k + '"' + (s.status === k ? ' selected' : '') + '>' + esc(l) + '</option>').join('');
+      return '<tr data-sid="' + s.id + '">' +
+        '<td><span class="tag-soft">' + esc(s.source_type_label || s.source_type) + '</span><div class="muted small">' + esc(s.source_kind_label || s.source_kind) + '</div></td>' +
+        '<td>' + (s.url ? '<a href="' + esc(s.url) + '" target="_blank" rel="noopener">' + esc(s.name || s.url) + '</a>' : esc(s.name || '—')) + (s.domain ? '<div class="muted small">' + esc(s.domain) + '</div>' : '') + '</td>' +
+        '<td>' + esc(s.platform || '—') + '</td>' +
+        '<td><select class="src-status" data-id="' + s.id + '">' + statusOpts + '</select></td>' +
+        '<td>' + esc(String(s.cited_count || 0)) + '</td>' +
+        '<td>' + esc(s.index_status || 'unmonitored') + '</td>' +
+        '<td class="small muted">' + esc((s.notes || '').slice(0, 80)) + ' <button class="btn btn-sm btn-del-source" data-id="' + s.id + '">删除</button></td></tr>';
+    }).join('') : '<tr><td colspan="7" class="muted small">还没有信源。可手动添加，或点「从 AI 引用生成候选」。</td></tr>';
+    $('#app').innerHTML =
+      '<header class="page-head"><div><h1>信源库 · 自有/第三方/UGC 信源结构</h1>' +
+      '<p class="muted">按「自有官方页 → 第三方权威源 → UGC 平台」管理信源台账；生成官方页修复包、从 AI 引用发现候选、跟踪发布/收录/被 AI 引用状态</p></div></header>' +
+      '<section class="stats-grid">' +
+        '<div class="stat"><div class="stat-num">' + (data.total || 0) + '</div><div class="stat-label">信源总数</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (byType.owned || 0) + '</div><div class="stat-label">自有/官方</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (byType.third_party || 0) + '</div><div class="stat-label">第三方</div></div>' +
+        '<div class="stat"><div class="stat-num">' + (byType.ugc || 0) + '</div><div class="stat-label">UGC/平台</div></div>' +
+        '<div class="stat"><div class="stat-num">' + ((byStatus.cited || 0) + (byStatus.published || 0) + (byStatus.indexed || 0)) + '</div><div class="stat-label">已发布/收录/被引</div></div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>选择商品 &amp; 信源操作</h3><span class="muted small">修复包只使用商品知识库已核验事实，不自动改官网；信源状态需人工维护</span></div>' +
+        '<div class="row" style="align-items:center;flex-wrap:wrap;gap:8px">' +
+          '<select id="src-product" class="grow">' + prodOpts + '</select>' +
+          '<input id="src-fixpack-url" class="grow" placeholder="官方商品页 URL（可选；留空用知识库来源/占位域名）">' +
+          '<button class="btn btn-primary btn-sm" id="btn-fixpack">生成官方页修复包</button>' +
+          '<button class="btn btn-sm" id="btn-discover-sources">从 AI 引用生成候选</button>' +
+        '</div>' +
+        '<div class="row" style="flex-wrap:wrap;gap:8px;margin-top:10px">' +
+          '<select id="src-new-type">' + typeOpts + '</select>' +
+          '<select id="src-new-kind">' + kindOpts + '</select>' +
+          '<input id="src-new-name" placeholder="信源名称（如 官网参数页 / 某某评测）">' +
+          '<input id="src-new-url" class="grow" placeholder="https://…">' +
+          '<input id="src-new-platform" placeholder="平台（如 zhihu/media）" style="width:150px">' +
+          '<input id="src-new-notes" class="grow" placeholder="备注">' +
+          '<button class="btn btn-sm btn-primary" id="btn-add-source">添加信源</button>' +
+        '</div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>信源台账</h3><span class="muted small">共 ' + sources.length + ' 条 · 引用次数来自 AI 分析 citations 匹配 · 收录状态取自收录监测</span></div>' +
+        '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>类型</th><th>名称/链接</th><th>平台</th><th>状态</th><th>AI 引用次数</th><th>收录</th><th>备注/操作</th></tr></thead><tbody>' + sourceRows + '</tbody></table></div>' +
+      '</section>';
+    $('#src-product').addEventListener('change', (e) => { SOURCE_PRODUCT = e.target.value; render(); });
+    $('#btn-add-source').addEventListener('click', async () => {
+      const url = ($('#src-new-url').value || '').trim();
+      const name = ($('#src-new-name').value || '').trim();
+      if (!url && !name) return toast('至少填写名称或 URL', 'warn');
+      try {
+        await api('/products/' + SOURCE_PRODUCT + '/sources', { method: 'POST', body: {
+          source_type: $('#src-new-type').value, source_kind: $('#src-new-kind').value,
+          name: name, url: url, platform: ($('#src-new-platform').value || '').trim(),
+          notes: ($('#src-new-notes').value || '').trim(), status: 'planned',
+        } });
+        toast('已添加信源'); render();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    $('#btn-discover-sources').addEventListener('click', async () => {
+      try {
+        const r = await api('/products/' + SOURCE_PRODUCT + '/sources/discover-from-citations', { method: 'POST', body: {} });
+        toast('AI 引用候选：新增 ' + r.created + ' 个' + (r.skipped ? '，跳过 ' + r.skipped + ' 个' : ''), 'ok'); render();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    $('#btn-fixpack').addEventListener('click', async () => {
+      try {
+        const r = await api('/products/' + SOURCE_PRODUCT + '/sources/official-fixpack', { method: 'POST', body: { url: ($('#src-fixpack-url').value || '').trim() } });
+        showFixpack(r);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    $$('.src-status', $('#app')).forEach((sel) => sel.addEventListener('change', async () => {
+      try { await api('/sources/' + sel.dataset.id, { method: 'PATCH', body: { status: sel.value } }); toast('信源状态已更新'); render(); }
+      catch (e) { toast(e.message, 'err'); }
+    }));
+    $$('.btn-del-source', $('#app')).forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('删除信源 #' + btn.dataset.id + '？')) return;
+      try { await api('/sources/' + btn.dataset.id, { method: 'DELETE' }); toast('已删除'); render(); }
+      catch (e) { toast(e.message, 'err'); }
+    }));
+  }
+
+  function showFixpack(r) {
+    const section = (id, title, text) => '<details style="margin-top:8px" open><summary><b>' + esc(title) + '</b> <button class="btn btn-sm" data-copy="' + id + '">复制</button></summary><pre id="' + id + '" style="white-space:pre-wrap;word-break:break-word;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;font-size:12px;max-height:280px;overflow:auto">' + esc(text) + '</pre></details>';
+    const checklist = (r.checklist || []).map((x) => '<li>' + esc(x) + '</li>').join('');
+    openModal(
+      '<h3>官方页 GEO 修复包 · #' + esc(String(r.product_id)) + ' ' + esc(r.name || '') + '</h3>' +
+      '<div class="muted small">' + esc(r.note || '') + ' · 已核验事实 ' + esc(String(r.facts_count || 0)) + ' 条 · 页面 URL：' + esc(r.url || '') + '</div>' +
+      (r.placeholder_domain ? '<div class="art-warn" style="margin-top:6px">未找到官方链接，修复包里使用了占位域名 your-domain.example，请替换为官方域名/官方商品页 URL 后重新生成。</div>' : '') +
+      section('fp-robots', 'robots.txt', r.robots_txt || '') +
+      section('fp-llms', 'llms.txt', r.llms_txt || '') +
+      section('fp-jsonld', 'JSON-LD（Product / FAQPage / Organization）', r.jsonld_text || '') +
+      section('fp-page', '页面大纲 / 文案（人工确认后部署）', r.page_md || '') +
+      '<details style="margin-top:8px"><summary><b>部署检查清单</b></summary><ul>' + checklist + '</ul></details>' +
+      '<div class="modal-actions"><button class="btn btn-primary" id="fixpack-close">关闭</button></div>');
+    const m = $('.modal'); if (m) m.classList.add('modal-wide');
+    $('#fixpack-close').addEventListener('click', closeModal);
+    $$('[data-copy]', $('#modal-root')).forEach((btn) => btn.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      const el = $('#' + btn.dataset.copy);
+      const ok = el ? await copyText(el.textContent || '') : false;
+      toast(ok ? '已复制' : '复制失败', ok ? 'ok' : 'err');
+    }));
   }
 
   window.addEventListener('hashchange', render);

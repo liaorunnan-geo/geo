@@ -35,6 +35,7 @@ from .agent import (
     site_audit,
     skills,
     snapshots,
+    source_registry,
 )
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
@@ -45,6 +46,7 @@ from .models import (
     ContentPublication,
     ContentReview,
     DataGapTask,
+    GeoSource,
     IndexMonitorRecord,
     Product,
     ProductEvidence,
@@ -54,7 +56,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.7.3")
+APP_VERSION = os.getenv("APP_VERSION", "0.8.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -123,6 +125,8 @@ def info():
                       "/api/content/articles/review-batch", "/api/publish/tasks/batch",
                       "/api/publish/tasks", "/api/publish/queue", "/api/publish/queue/next",
                       "/api/publish/summary", "/api/stats", "/api/geo/site-audit",
+                      "/api/products/{id}/sources", "/api/products/{id}/sources/discover-from-citations",
+                      "/api/products/{id}/sources/official-fixpack",
                       "/api/effect/overview", "/api/effect/monitor",
                       "/api/products/{id}/content-strategy", "/api/products/{id}/gap-tasks",
                       "/api/products/{id}/conflicts", "/api/params/{id}/versions"],
@@ -219,10 +223,20 @@ _INTENT_ORDER = {n: i for i, n in enumerate(templates.QUESTION_INTENTS)}
 
 
 def question_dict(q: UserQuestion, product_name: str = "") -> dict:
+    dim = question_miner.effective_dimension(q)
+    try:
+        elements = json.loads(q.intent_elements_json or "{}")
+    except Exception:
+        elements = {}
     d = {
         "id": q.id, "product_id": q.product_id, "intent": q.intent, "question": q.question,
         "advantage": q.advantage or "", "rationale": q.rationale or "",
         "priority": q.priority or 0, "is_key": bool(q.is_key), "source": q.source or "",
+        "intent_dimension": dim, "intent_dimension_label": question_miner.DIMENSION_LABELS.get(dim, dim),
+        "intent_elements": elements if isinstance(elements, dict) else {},
+        "content_form": q.content_form or question_miner.DIMENSION_CONTENT_FORMS.get(dim, ""),
+        "channel_suggestion": q.channel_suggestion or question_miner.DIMENSION_CHANNELS.get(dim, ""),
+        "funnel_stage": q.funnel_stage or question_miner.DIMENSION_DEFAULT_FUNNEL.get(dim, ""),
         "created_at": _iso(q.created_at), "updated_at": _iso(q.updated_at),
     }
     if product_name:
@@ -755,6 +769,11 @@ def generate_questions(pid: int, background_tasks: BackgroundTasks, db: Session 
     p = _get_product_or_404(db, pid)
     if not p.params:
         raise HTTPException(400, "商品知识库为空，请先补充参数再挖掘问题")
+    verified_nonbasic = [x for x in p.params
+                         if bool(x.verified) and (x.verify_status or "") != "conflict"
+                         and (x.category or "") != "基础信息"]
+    if not verified_nonbasic:
+        raise HTTPException(400, "商品知识库还没有已核验的非基础参数：问题挖掘只能基于已核验事实，请先核验参数")
     job = CollectionJob(
         product_id=pid, input_type="question_mining", input_value="",
         input_summary=f"问题挖掘：{p.name}"[:500], status="pending",
@@ -770,10 +789,16 @@ def generate_questions(pid: int, background_tasks: BackgroundTasks, db: Session 
 def list_product_questions(pid: int, db: Session = Depends(get_db)):
     _get_product_or_404(db, pid)
     qs = sort_questions(db.query(UserQuestion).filter(UserQuestion.product_id == pid).all())
+    dim_counts = {d: 0 for d in question_miner.INTENT_DIMENSIONS}
+    for q in qs:
+        d = question_miner.effective_dimension(q)
+        dim_counts[d] = dim_counts.get(d, 0) + 1
     return {
         "product_id": pid,
         "total": len(qs),
         "key_count": sum(1 for q in qs if q.is_key),
+        "dimensions": [{"key": d, "label": question_miner.DIMENSION_LABELS[d],
+                        "count": dim_counts.get(d, 0)} for d in question_miner.INTENT_DIMENSIONS],
         "questions": [question_dict(q) for q in qs],
     }
 
@@ -787,6 +812,17 @@ def add_question(pid: int, body: schemas.QuestionCreate, db: Session = Depends(g
     intent = (body.intent or "").strip()
     if intent not in templates.QUESTION_INTENTS:
         raise HTTPException(400, f"intent 仅支持：{'/'.join(templates.QUESTION_INTENTS)}")
+    dim = (body.intent_dimension or "").strip()
+    if dim and dim not in question_miner.INTENT_DIMENSIONS:
+        raise HTTPException(400, f"intent_dimension 仅支持：{'/'.join(question_miner.INTENT_DIMENSIONS)}")
+    if not dim:
+        dim = question_miner.classify_dimension(qtext, intent)
+    funnel = (body.funnel_stage or "").strip()
+    if funnel and funnel not in question_miner.FUNNEL_STAGES:
+        raise HTTPException(400, f"funnel_stage 仅支持：{'/'.join(question_miner.FUNNEL_STAGES)}")
+    if not funnel:
+        funnel = question_miner.DIMENSION_DEFAULT_FUNNEL.get(dim, "awareness")
+    elements = body.intent_elements if isinstance(body.intent_elements, dict) else question_miner.extract_intent_elements(qtext)
     is_key = bool(body.is_key)
     if is_key:
         _ensure_key_capacity(db, pid)
@@ -794,6 +830,10 @@ def add_question(pid: int, body: schemas.QuestionCreate, db: Session = Depends(g
         product_id=pid, intent=intent, question=qtext[:300],
         advantage=(body.advantage or "").strip()[:300], rationale=(body.rationale or "").strip()[:300],
         priority=max(0, min(100, int(body.priority or 60))), is_key=is_key, source="manual",
+        intent_dimension=dim, intent_elements_json=json.dumps(elements, ensure_ascii=False),
+        content_form=question_miner.DIMENSION_CONTENT_FORMS.get(dim, ""),
+        channel_suggestion=question_miner.DIMENSION_CHANNELS.get(dim, ""),
+        funnel_stage=funnel,
     )
     db.add(q)
     db.commit()
@@ -815,6 +855,20 @@ def update_question(qid: int, body: schemas.QuestionUpdate, db: Session = Depend
         if not t:
             raise HTTPException(400, "问题不能为空")
         q.question = t[:300]
+    if body.intent_dimension is not None:
+        dim = (body.intent_dimension or "").strip()
+        if dim and dim not in question_miner.INTENT_DIMENSIONS:
+            raise HTTPException(400, f"intent_dimension 仅支持：{'/'.join(question_miner.INTENT_DIMENSIONS)}")
+        q.intent_dimension = dim or question_miner.classify_dimension(q.question, q.intent)
+        q.content_form = question_miner.DIMENSION_CONTENT_FORMS.get(q.intent_dimension, "")
+        q.channel_suggestion = question_miner.DIMENSION_CHANNELS.get(q.intent_dimension, "")
+    if body.intent_elements is not None:
+        q.intent_elements_json = json.dumps(body.intent_elements if isinstance(body.intent_elements, dict) else {}, ensure_ascii=False)
+    if body.funnel_stage is not None:
+        fs = (body.funnel_stage or "").strip()
+        if fs and fs not in question_miner.FUNNEL_STAGES:
+            raise HTTPException(400, f"funnel_stage 仅支持：{'/'.join(question_miner.FUNNEL_STAGES)}")
+        q.funnel_stage = fs or question_miner.DIMENSION_DEFAULT_FUNNEL.get(question_miner.effective_dimension(q), "awareness")
     if body.advantage is not None:
         q.advantage = body.advantage.strip()[:300]
     if body.rationale is not None:
@@ -847,7 +901,8 @@ def clear_product_questions(pid: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/questions")
-def list_all_questions(intent: str = "", key_only: bool = False, product_id: str = "", db: Session = Depends(get_db)):
+def list_all_questions(intent: str = "", key_only: bool = False, product_id: str = "",
+                       dimension: str = "", db: Session = Depends(get_db)):
     query = db.query(UserQuestion, Product.name).join(Product, UserQuestion.product_id == Product.id)
     if intent:
         query = query.filter(UserQuestion.intent == intent)
@@ -855,11 +910,218 @@ def list_all_questions(intent: str = "", key_only: bool = False, product_id: str
         query = query.filter(UserQuestion.is_key.is_(True))
     if product_id.strip().isdigit():
         query = query.filter(UserQuestion.product_id == int(product_id))
+    if dimension:
+        if dimension not in question_miner.INTENT_DIMENSIONS:
+            raise HTTPException(400, f"dimension 仅支持：{'/'.join(question_miner.INTENT_DIMENSIONS)}")
+        query = query.filter(func.coalesce(UserQuestion.intent_dimension, "") == dimension)
     rows = query.all()
     qs = [question_dict(q, name) for q, name in rows]
     qs.sort(key=lambda d: (d["product_id"], 0 if d["is_key"] else 1,
                            _INTENT_ORDER.get(d["intent"], 99), -d["priority"], d["id"]))
     return qs
+
+
+# ---------------------------------------------------------------- 信源库（v0.8：自有/第三方/UGC 信源结构）
+
+def _source_stats(db: Session, product_id: int, sources: list) -> tuple:
+    """计算每个信源的 AI 引用次数（citations 匹配）与最近收录状态。"""
+    runs = db.query(AiAnalysisRun).filter(AiAnalysisRun.product_id == product_id).all()
+    monitors = (db.query(IndexMonitorRecord)
+                .filter(IndexMonitorRecord.product_id == product_id)
+                .order_by(IndexMonitorRecord.checked_at.asc(), IndexMonitorRecord.id.asc()).all())
+    out = []
+    for s in sources:
+        cited = 0
+        for r in runs:
+            cits = _j(r.citations_json, []) or []
+            if s.url:
+                if geo_strategy.run_cited_urls(cits, [s.url]):
+                    cited += 1
+            elif s.domain:
+                d = s.domain.lower()
+                if any(d in str(c.get("url") or "").lower() or d in str(c.get("site") or "").lower()
+                       for c in cits if isinstance(c, dict)):
+                    cited += 1
+        st = "unmonitored"
+        for m in monitors:
+            if s.publication_id and m.publication_id == s.publication_id:
+                st = m.index_status or "unknown"
+            elif s.url and (m.url or "").strip() and geo_strategy._url_match(m.url.strip(), s.url):
+                st = m.index_status or "unknown"
+        out.append((cited, st))
+    return out, runs
+
+
+def source_dict(s: GeoSource, cited: int = 0, index_status: str = "unmonitored") -> dict:
+    return {
+        "id": s.id, "product_id": s.product_id,
+        "source_type": s.source_type or "third_party",
+        "source_type_label": source_registry.TYPE_LABELS.get(s.source_type, s.source_type or ""),
+        "source_kind": s.source_kind or "other",
+        "source_kind_label": source_registry.KIND_LABELS.get(s.source_kind, s.source_kind or ""),
+        "platform": s.platform or "", "domain": s.domain or "",
+        "name": s.name or "", "url": s.url or "",
+        "status": s.status or "planned",
+        "status_label": source_registry.STATUS_LABELS.get(s.status, s.status or ""),
+        "target_question_ids": _j(s.target_question_ids_json, []),
+        "article_id": s.article_id, "publication_id": s.publication_id,
+        "owner": s.owner or "", "notes": s.notes or "",
+        "cited_count": int(cited), "index_status": index_status,
+        "last_checked_at": _iso(s.last_checked_at),
+        "created_at": _iso(s.created_at), "updated_at": _iso(s.updated_at),
+    }
+
+
+def _validate_source_fields(source_type=None, source_kind=None, status=None):
+    if source_type is not None and source_type not in source_registry.SOURCE_TYPES:
+        raise HTTPException(400, f"source_type 仅支持：{'/'.join(source_registry.SOURCE_TYPES)}")
+    if source_kind is not None and source_kind not in source_registry.SOURCE_KINDS:
+        raise HTTPException(400, f"source_kind 仅支持：{'/'.join(source_registry.SOURCE_KINDS)}")
+    if status is not None and status not in source_registry.SOURCE_STATUSES:
+        raise HTTPException(400, f"status 仅支持：{'/'.join(source_registry.SOURCE_STATUSES)}")
+
+
+@app.get("/api/products/{pid}/sources")
+def list_sources(pid: int, source_type: str = "", status: str = "", db: Session = Depends(get_db)):
+    _get_product_or_404(db, pid)
+    _validate_source_fields(source_type=source_type or None, status=status or None)
+    all_rows = db.query(GeoSource).filter(GeoSource.product_id == pid).all()
+    query = db.query(GeoSource).filter(GeoSource.product_id == pid)
+    if source_type:
+        query = query.filter(GeoSource.source_type == source_type)
+    if status:
+        query = query.filter(GeoSource.status == status)
+    rows = query.order_by(GeoSource.id.desc()).all()
+    stats, _runs = _source_stats(db, pid, rows)
+    by_type = {t: 0 for t in source_registry.SOURCE_TYPES}
+    by_status = {s: 0 for s in source_registry.SOURCE_STATUSES}
+    for r in all_rows:
+        by_type[r.source_type] = by_type.get(r.source_type, 0) + 1
+        by_status[r.status] = by_status.get(r.status, 0) + 1
+    return {
+        "product_id": pid, "total": len(all_rows),
+        "summary": {"by_type": by_type, "by_status": by_status},
+        "sources": [source_dict(r, *stats[i]) for i, r in enumerate(rows)],
+        "filter": {"source_type": source_type, "status": status},
+    }
+
+
+@app.post("/api/products/{pid}/sources", status_code=201)
+def add_source(pid: int, body: schemas.SourceCreate, db: Session = Depends(get_db)):
+    _get_product_or_404(db, pid)
+    _validate_source_fields(body.source_type, body.source_kind, body.status)
+    url = (body.url or "").strip()[:1024]
+    domain = source_registry.derive_domain(url)
+    name = (body.name or "").strip()[:256] or domain or url[:80]
+    qids = body.target_question_ids if isinstance(body.target_question_ids, list) else []
+    s = GeoSource(
+        product_id=pid, source_type=body.source_type or "third_party",
+        source_kind=body.source_kind or "other", platform=(body.platform or "").strip()[:64],
+        domain=domain, name=name, url=url, status=body.status or "planned",
+        target_question_ids_json=json.dumps([int(x) for x in qids if str(x).isdigit()], ensure_ascii=False),
+        article_id=body.article_id, publication_id=body.publication_id,
+        owner=(body.owner or "").strip()[:64], notes=(body.notes or "").strip(),
+    )
+    db.add(s)
+    db.commit()
+    db.refresh(s)
+    stats, _ = _source_stats(db, pid, [s])
+    return source_dict(s, *stats[0])
+
+
+@app.patch("/api/sources/{sid}")
+def update_source(sid: int, body: schemas.SourceUpdate, db: Session = Depends(get_db)):
+    s = db.get(GeoSource, sid)
+    if not s:
+        raise HTTPException(404, "信源不存在")
+    _validate_source_fields(body.source_type, body.source_kind, body.status)
+    if body.source_type is not None:
+        s.source_type = body.source_type
+    if body.source_kind is not None:
+        s.source_kind = body.source_kind
+    if body.platform is not None:
+        s.platform = body.platform.strip()[:64]
+    if body.name is not None:
+        s.name = body.name.strip()[:256]
+    if body.url is not None:
+        s.url = body.url.strip()[:1024]
+        s.domain = source_registry.derive_domain(s.url)
+    if body.status is not None:
+        s.status = body.status
+        if body.status in ("indexed", "cited"):
+            s.last_checked_at = utcnow()
+    if body.notes is not None:
+        s.notes = body.notes.strip()
+    if body.owner is not None:
+        s.owner = body.owner.strip()[:64]
+    if body.target_question_ids is not None:
+        s.target_question_ids_json = json.dumps([int(x) for x in body.target_question_ids if str(x).isdigit()], ensure_ascii=False)
+    if body.article_id is not None:
+        s.article_id = body.article_id
+    if body.publication_id is not None:
+        s.publication_id = body.publication_id
+    s.updated_at = utcnow()
+    db.commit()
+    db.refresh(s)
+    stats, _ = _source_stats(db, s.product_id, [s])
+    return source_dict(s, *stats[0])
+
+
+@app.delete("/api/sources/{sid}", status_code=204)
+def delete_source(sid: int, db: Session = Depends(get_db)):
+    s = db.get(GeoSource, sid)
+    if not s:
+        raise HTTPException(404, "信源不存在")
+    db.delete(s)
+    db.commit()
+
+
+@app.post("/api/products/{pid}/sources/discover-from-citations")
+def discover_sources_from_citations(pid: int, db: Session = Depends(get_db)):
+    """从 AI 回答的引用列表发现第三方/平台候选信源，按域名聚合去重，写入 planned 状态信源库。"""
+    _get_product_or_404(db, pid)
+    runs = (db.query(AiAnalysisRun).filter(AiAnalysisRun.product_id == pid)
+            .order_by(AiAnalysisRun.created_at.asc(), AiAnalysisRun.id.asc()).all())
+    candidates = source_registry.collect_citation_candidates(runs)
+    existing = db.query(GeoSource).filter(GeoSource.product_id == pid).all()
+    have_domains = {(x.domain or "").lower() for x in existing if x.domain}
+    have_urls = {x.url for x in existing if x.url}
+    pub_urls = [p.url for p in (db.query(ContentPublication)
+                .join(ContentArticle, ContentPublication.article_id == ContentArticle.id)
+                .filter(ContentArticle.product_id == pid, ContentPublication.status == "published").all())
+                if p.url and p.url.strip()]
+    created, skipped = [], 0
+    for c in candidates:
+        dom = (c.get("domain") or "").lower()
+        url = c.get("url") or ""
+        if dom in have_domains or (url and url in have_urls):
+            skipped += 1
+            continue
+        if url and any(geo_strategy._url_match(url, pu) for pu in pub_urls):
+            skipped += 1   # 我方已发布内容，已有发布/收录链路跟踪
+            continue
+        stype, kind, platform = source_registry.classify_domain(dom, url, c.get("site") or "", " ".join(c.get("titles") or []))
+        titles = "；".join((c.get("titles") or [])[:2])
+        notes = f"来自 AI 引用 {c.get('count', 0)} 次" + (f"；标题：{titles}" if titles else "")
+        s = GeoSource(product_id=pid, source_type=stype, source_kind=kind, platform=platform,
+                      domain=dom, name=c.get("site") or dom, url=url, status="planned", notes=notes[:1000])
+        db.add(s)
+        db.flush()
+        created.append(s)
+        have_domains.add(dom)
+        if url:
+            have_urls.add(url)
+    db.commit()
+    return {"total_candidates": len(candidates), "created": len(created), "skipped": skipped,
+            "sources": [source_dict(s) for s in created]}
+
+
+@app.post("/api/products/{pid}/sources/official-fixpack")
+def official_fixpack(pid: int, body: schemas.OfficialFixpackRequest, db: Session = Depends(get_db)):
+    """生成官方页 GEO 修复包（robots/llms.txt/JSON-LD/页面大纲/FAQ/检查清单），仅基于已核验事实。"""
+    p = _get_product_or_404(db, pid)
+    qs = [q for q in db.query(UserQuestion).filter(UserQuestion.product_id == pid, UserQuestion.is_key.is_(True)).all()]
+    return source_registry.build_official_fixpack(p, qs, official_url=(body.url or "").strip())
 
 
 # ---------------------------------------------------------------- AI 推荐分析（模块三）
@@ -979,7 +1241,7 @@ def create_ai_run(body: schemas.AiRunCreate, db: Session = Depends(get_db)):
     analysis["metrics"] = metrics
     brands = analysis.get("brands") or sorted({r["brand"] for r in analysis["recommendations"] if r.get("brand")})
     source = (body.source or "browser").strip().lower()
-    if source not in ("browser", "api", "manual"):
+    if source not in ("browser", "api", "manual", "sampler"):
         source = "browser"
     sample_index = max(1, min(99, int(body.sample_index or 1)))
     search_enabled = bool(body.search_enabled) if body.search_enabled is not None else True

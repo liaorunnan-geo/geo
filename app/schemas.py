@@ -73,6 +73,9 @@ class QuestionCreate(BaseModel):
     rationale: str = ""
     priority: int = 60
     is_key: bool = False
+    intent_dimension: str = ""          # task / scene / comparison / emotion / result；留空按问题自动归类
+    intent_elements: Optional[dict] = None
+    funnel_stage: str = ""              # awareness / decision / validation
 
 
 class QuestionUpdate(BaseModel):
@@ -82,6 +85,9 @@ class QuestionUpdate(BaseModel):
     rationale: Optional[str] = None
     priority: Optional[int] = None
     is_key: Optional[bool] = None
+    intent_dimension: Optional[str] = None
+    intent_elements: Optional[dict] = None
+    funnel_stage: Optional[str] = None
 
 
 class AiRunCreate(BaseModel):
@@ -194,3 +200,36 @@ class GapTaskUpdate(BaseModel):
 class SiteAuditRequest(BaseModel):
     """站点 GEO 就绪度审计（v0.7.3）：只读抓取给定 URL 的 robots / llms.txt / JSON-LD / 可提取性。"""
     url: str
+
+
+class SourceCreate(BaseModel):
+    """信源库（v0.8）：owned / third_party / ugc 台账。"""
+    source_type: str = "third_party"
+    source_kind: str = "other"
+    platform: str = ""
+    name: str = ""
+    url: str = ""
+    status: str = "planned"
+    notes: str = ""
+    owner: str = ""
+    target_question_ids: Optional[list[int]] = None
+    article_id: Optional[int] = None
+    publication_id: Optional[int] = None
+
+
+class SourceUpdate(BaseModel):
+    source_type: Optional[str] = None
+    source_kind: Optional[str] = None
+    platform: Optional[str] = None
+    name: Optional[str] = None
+    url: Optional[str] = None
+    status: Optional[str] = None
+    notes: Optional[str] = None
+    owner: Optional[str] = None
+    target_question_ids: Optional[list[int]] = None
+    article_id: Optional[int] = None
+    publication_id: Optional[int] = None
+
+
+class OfficialFixpackRequest(BaseModel):
+    url: str = ""

@@ -141,10 +141,39 @@ class UserQuestion(Base):
     priority = Column(Integer, default=60)                              # 0-100 热度×匹配度
     is_key = Column(Boolean, default=False)                             # 是否重点问题（5~10 个）
     source = Column(String(16), default="llm")                          # llm / rule / manual
+    # ---- v0.8 意图词五维（参考 BV1vdb36vEGT p8：任务/场景/比较与决策/情感与求助/结果与定义）----
+    intent_dimension = Column(String(24), default="", index=True)      # task / scene / comparison / emotion / result
+    intent_elements_json = Column(Text, default="{}")                   # {location, condition, budget, function, emotion, goal}
+    content_form = Column(String(64), default="")                      # 保姆级实操手册/场景故事/对比文/情绪安抚+应急方案/案例榜单等
+    channel_suggestion = Column(String(255), default="")               # 建议发布渠道
+    funnel_stage = Column(String(24), default="")                      # awareness / decision / validation
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     product = relationship("Product", back_populates="questions")
+
+
+class GeoSource(Base):
+    """信源库（v0.8）：own/third_party/ugc 信源台账 + 引用缺口/官方修复包。"""
+    __tablename__ = "geo_sources"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    source_type = Column(String(24), default="third_party", index=True)  # owned / third_party / ugc
+    source_kind = Column(String(32), default="other")                    # official_site/official_store/spec_page/review/media/encyclopedia/qa/ecommerce/ugc_platform/other
+    platform = Column(String(64), default="")
+    domain = Column(String(128), default="", index=True)
+    name = Column(String(256), default="")
+    url = Column(String(1024), default="")
+    status = Column(String(24), default="planned", index=True)           # planned/contacted/published/indexed/cited
+    target_question_ids_json = Column(Text, default="[]")
+    article_id = Column(Integer, nullable=True)
+    publication_id = Column(Integer, nullable=True)
+    owner = Column(String(64), default="")
+    notes = Column(Text, default="")
+    last_checked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class AiAnalysisRun(Base):

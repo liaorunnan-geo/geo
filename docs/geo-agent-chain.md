@@ -173,3 +173,10 @@
 - **意图词五维**：问题挖掘输出加 `intent_dimension/intent_elements/content_form`；问题页面按五维筛选；内容写作 Prompt 按维度选模板；平台策略加 `channel_suggestion`；效果页按维度看覆盖/引用。
 - **自动采样（参考 paocong）**：外部 sampler worker 调 `/api/ai-analysis/runs`（source=sampler、sample_index、test_batch）；后续可加 `ai-sampling/jobs` 与定时复测。
 - **信源结构**：`geo_sources` 表 + 官网修复包 + 第三方缺口任务；`geo_strategy` 读取信源层次/引用份额。
+
+## 12. v0.8.0 更新（2027-01-02）
+
+- **五维意图词**：`user_questions` 已加 `intent_dimension/intent_elements_json/content_form/channel_suggestion/funnel_stage`；问题挖掘 Prompt/规则按五维生成、重点问题覆盖五维；`GET /api/questions?dimension=` + `#/questions` 五维筛选；`build_product_context` 只注入已核验参数，`questions/generate` 要求至少 1 条已核验非基础参数。内容写作 Prompt 的五维模板仍待下一步接入。
+- **自动采样 worker**：新增 `app/agent/ai_sampler.py`（参考 paocong；agent-browser 封装；豆包优先，支持 DeepSeek/Kimi/元宝/文小言）；本地运行 → `POST /api/ai-analysis/runs`（source=sampler、sample_index、test_batch、phase）；遇登录/验证码 `LoginRequired` 等人工；不绕过风控。
+- **信源库**：新增 `geo_sources`（owned/third_party/ugc）+ `/api/products/{pid}/sources*` 接口 + `#/sources` 页面；从 AI citations 发现候选、官方页修复包（robots/llms.txt/JSON-LD/页面文案，仅已核验事实）。
+- 当前局限更新：采样已可本机自动跑（需先 `--headed` 登录并验证各引擎选择器）；五维字段已入问题库但内容模板/渠道推荐/效果按五维拆分未做；`geo_sources` 未接入 `geo_strategy`/`coverage.by_source_type`；SOV/置信区间/AI 流量归因仍未做。

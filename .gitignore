@@ -29,3 +29,6 @@ test_uploads/
 test_spec.xlsx
 uploads/
 geo_dev.db
+
+# v0.8 采样 worker 本地数据（含 Chrome 登录 profile，禁止入库）
+data/

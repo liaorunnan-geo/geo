@@ -3,6 +3,7 @@
 > 范围：只覆盖国内 AI 引擎/国内搜索与平台；不接 ChatGPT/Perplexity/Google AI。
 > 参考仓库：`https://github.com/liaorunnan/paocong`（已克隆到工作区 `paocong/`）。
 > 现状：v0.7.3 已具备手工录入的采样字段（`sample_index/source/search_enabled`）、重复采样提示、有效覆盖、站点审计；但采样仍靠人工复制粘贴，测量不成立。
+> **实施状态（2027-01-02，v0.8.0）**：五维意图词字段与问题生成（§2）、国内 AI 采样 worker（§1，`app/agent/ai_sampler.py`，豆包优先）、信源库与官方修复包/引用候选（§3，`geo_sources`）已落地；指标升级与 AI 流量归因（§4）尚未做。详见 `docs/module9-ai-sampler.md`、`docs/module10-source-registry.md`、`docs/module2-question-mining.md` §7。
 
 ## 0. 三个模块与实施顺序
 
