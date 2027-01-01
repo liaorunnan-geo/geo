@@ -15,11 +15,13 @@ from ..models import (
     ContentArticle,
     ContentPublication,
     DataGapTask,
+    GeoSource,
     IndexMonitorRecord,
     Product,
+    UserQuestion,
 )
 from ..templates import PLATFORM_MAP
-from . import content_writer
+from . import content_writer, question_miner
 
 _PLATFORM_DOMAIN_HINTS = [
     ("zhihu", ("zhihu.com", "知乎")),
@@ -203,7 +205,33 @@ def _target_model_rec(product, rec: dict) -> bool:
     return model.lower() in rm.lower()
 
 
-def build_content_strategy(db, product_id: int, persona: str = "general", custom_persona: str = "") -> dict:
+def source_structure(db, product_id: int) -> dict:
+    """信源库结构（v0.8）：自有/第三方/UGC 计数与缺口（供内容策略/渠道策略参考）。"""
+    rows = (db.query(GeoSource).filter(GeoSource.product_id == product_id)
+            .order_by(GeoSource.id.desc()).all())
+    by_type = {"owned": 0, "third_party": 0, "ugc": 0}
+    by_status = {"planned": 0, "contacted": 0, "published": 0, "indexed": 0, "cited": 0}
+    for s in rows:
+        by_type[s.source_type] = by_type.get(s.source_type, 0) + 1
+        by_status[s.status] = by_status.get(s.status, 0) + 1
+    gaps = []
+    if not by_type.get("owned"):
+        gaps.append({"type": "owned", "title": "缺少自有官方页/官方参数页信源",
+                     "action": "建立官方商品页并用「官方页修复包」整改 robots/llms.txt/JSON-LD/FAQ"})
+    if not by_type.get("third_party"):
+        gaps.append({"type": "third_party", "title": "缺少第三方权威信源",
+                     "action": "从 AI 引用发现候选 + 联系媒体评测/检测报告/百科/问答"})
+    return {
+        "total": len(rows), "by_type": by_type, "by_status": by_status,
+        "gaps": gaps,
+        "sources": [{"id": s.id, "source_type": s.source_type, "source_kind": s.source_kind,
+                     "name": s.name, "url": s.url, "platform": s.platform, "status": s.status}
+                    for s in rows[:20]],
+    }
+
+
+def build_content_strategy(db, product_id: int, persona: str = "general", custom_persona: str = "",
+                           dimension: str = "") -> dict:
     """汇总 AI 推荐分析 + 历史发布效果，产出内容选题/渠道策略（供内容生成与前端展示）。"""
     product = db.get(Product, product_id)
     runs = (db.query(AiAnalysisRun)
@@ -277,9 +305,13 @@ def build_content_strategy(db, product_id: int, persona: str = "general", custom
                        "reason": "冷启动：暂无 AI 推荐分析数据", "evidence_required": False})
 
     sig = platform_signals(db, product_id)
+    if not dimension:
+        key_qs = (db.query(UserQuestion)
+                  .filter(UserQuestion.product_id == product_id, UserQuestion.is_key.is_(True)).all())
+        dimension = question_miner.dominant_dimension(key_qs) if key_qs else ""
     ch = content_writer.recommend_platforms(
         "custom" if persona == "custom" else persona, custom_text=custom_persona,
-        signals=sig,
+        signals=sig, dimension=dimension,
     )
     return {
         "product_id": product_id,
@@ -292,11 +324,15 @@ def build_content_strategy(db, product_id: int, persona: str = "general", custom
         "missing_info_counts": [{"text": k, "count": missing_counter[k]} for k in missing_sorted[:12]],
         "history_effect": _publication_history(db, product_id),
         "data_gaps": gap_items,
+        "source_structure": source_structure(db, product_id),
         "topics": topics[:8],
         "channel_strategy": {
             "persona": ch["persona"], "persona_label": ch["persona_label"],
             "top": ch["top"], "recommendations": ch["recommendations"],
             "signals_applied": ch["signals_applied"], "algorithm": ch["algorithm"],
+            "dimension": ch.get("dimension", ""),
+            "dimension_label": ch.get("dimension_label", ""),
+            "dimension_channels": ch.get("dimension_channels", ""),
         },
     }
 

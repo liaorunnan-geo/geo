@@ -79,3 +79,10 @@ python -m app.agent.ai_sampler --product-id 1 --engines doubao,deepseek,kimi --r
 - `tests/test_ai_sampler.py`（4 项）：矩阵顺序/sample_index、citations/payload 字段、用假浏览器/假 API 完整跑 `run_sampler` 并验证 4 条 POST/截图/summary、API 接受 `source=sampler`。
 - 真机：`AgentBrowser` 打开 `https://example.com/` → `document.title` = `Example Domain`；豆包页面探针：输入框 1 个（ProseMirror）、发送按钮 `chat_input_send_button`、匿名发送 → `from_logout=1` → `LoginRequired`。
 - 全量：`python -m pytest tests -q` → **82 passed**。
+
+## 8. 2027-01-02 探针补充
+
+- DeepSeek：`https://chat.deepseek.com/` 未登录重定向到 `/sign_in`，页面无输入框（需登录）；
+- Kimi：`https://www.kimi.com/` 未登录页面有输入框但发送后触发 `LoginRequired`（需登录）；
+- 豆包：匿名可打开、输入 ProseMirror、发送按钮异步出现，点击发送被重定向 `?from_logout=1`；worker 已识别 `LoginRequired`。
+- 结论：三个主要引擎的真实「登录后回答抽取」选择器仍需在人工登录态下按 `--headed --repeats 1 --limit-questions 1` 逐项验收；失败会明确记录，不会编造答案。

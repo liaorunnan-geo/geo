@@ -17,7 +17,7 @@ from ..templates import (
     PLATFORM_MAP,
     PLATFORMS,
 )
-from . import factlib, llm
+from . import factlib, llm, question_miner
 
 # ---------------------------------------------------------------- 人群 → 平台匹配
 
@@ -57,11 +57,13 @@ def _empty_signal(sig) -> bool:
     ])
 
 
-def recommend_platforms(persona_key: str, custom_text: str = "", signals: dict = None) -> dict:
+def recommend_platforms(persona_key: str, custom_text: str = "", signals: dict = None,
+                        dimension: str = "") -> dict:
     """平台推荐 v0.7：人群顺位基础分 + AI 实际引用来源 + 历史内容被引用 + 渠道收录 + 历史发布效果 + 是否允许发布。
 
     - 无历史信号（signals 为空或全为 0/None）→ 100% 沿用原固定顺位规则（冷启动）。
     - 已停用渠道（如小红书）→ 置底、disabled=True、绝不成为自动首选。
+    - dimension（v0.8 五维意图词）传入时，按问题库五维对应的渠道建议提高基础分（视频：任务/场景/比较/情感/结果 各有平台偏好）。
     """
     pkey = (persona_key or "general").strip()
     custom = (custom_text or "").strip()
@@ -103,6 +105,23 @@ def recommend_platforms(persona_key: str, custom_text: str = "", signals: dict =
             "title_rule": pl["title_rule"], "length": pl["length"],
             "signals": {},
         })
+
+    # v0.8：按意图维度渠道建议提高基础分（未传 dimension 时完全保持原行为）
+    dim = str(dimension or "").strip()
+    if dim not in question_miner.INTENT_DIMENSIONS:
+        dim = ""
+    dim_pref = list(question_miner.DIMENSION_PLATFORM_KEYS.get(dim, [])) if dim else []
+    if dim_pref:
+        for r in recs:
+            if r["key"] in dim_pref:
+                idx = dim_pref.index(r["key"])
+                new_base = 110.0 - idx * 5.0
+                if new_base > float(r["base_score"]):
+                    r["base_score"] = new_base
+                    r["score"] = new_base
+                    r["dimension_match"] = True
+                    r["reason"] = (f"按意图维度「{question_miner.DIMENSION_LABELS.get(dim, dim)}」渠道建议"
+                                   f"（{question_miner.DIMENSION_CHANNELS.get(dim, '')}）优先；" + r["reason"])
 
     # 仅当存在历史信号时叠加（冷启动不改变原有排序）
     if signal_available:
@@ -157,6 +176,9 @@ def recommend_platforms(persona_key: str, custom_text: str = "", signals: dict =
         "matched_from": matched_from, "recommendations": recs,
         "top": recs[0] if recs else None,
         "signals_applied": bool(signal_available),
+        "dimension": dim, "dimension_label": question_miner.DIMENSION_LABELS.get(dim, ""),
+        "dimension_channels": question_miner.DIMENSION_CHANNELS.get(dim, ""),
+        "dimension_platform_keys": dim_pref,
         "algorithm": "v0.7 人群顺位基础分 + AI 引用来源/历史内容被引/渠道收录/历史效果信号（无历史数据时冷启动沿用原规则；停用渠道不参与首选）",
     }
 
@@ -216,12 +238,15 @@ def build_product_context(p, verified_only: bool = True) -> str:
 
 # ---------------------------------------------------------------- 写作 Prompt
 
-WRITE_PROMPT_VERSION = "v2.2-20261227"
+WRITE_PROMPT_VERSION = "v2.3-20270102"
 
 WRITE_PROMPT = """你是资深的 GEO（生成式引擎优化）内容策略专家，同时是「__PLATFORM_NAME__」平台的资深创作者。请根据目标人群、已核验的商品知识库、用户问题与 GEO 策略上下文，写一篇符合「__PLATFORM_NAME__」平台风格、稍作修改即可直接发布的文章。文章既要让真实读者快速得到答案，也要让 AI 引擎能稳定摘录、引用其中的独立事实句与结构化块。
 
 【目标人群】
 __PERSONA__
+
+【本次意图词维度（来自问题库五维分类；决定内容形态与建议渠道）】
+__INTENT_DIMENSION__
 
 【已核验商品知识库（唯一事实来源；只能使用这里出现且已核验的事实与数据）】
 __PRODUCT__
@@ -291,12 +316,45 @@ __EXTRA__
 }"""
 
 
+def format_dimension_brief(dimension: str = "", questions=None) -> str:
+    """把五维意图词（BV1vdb36vEGT p8）转成给 LLM 的写作约束片段。"""
+    d = str(dimension or "").strip()
+    if d not in question_miner.INTENT_DIMENSIONS:
+        d = question_miner.dominant_dimension(questions) or "task"
+    label = question_miner.DIMENSION_LABELS.get(d, d)
+    form = question_miner.DIMENSION_CONTENT_FORMS.get(d, "")
+    channels = question_miner.DIMENSION_CHANNELS.get(d, "")
+    rule = question_miner.DIMENSION_WRITE_RULES.get(d, "")
+    elements = {k: [] for k in ("location", "condition", "budget", "function", "emotion", "goal")}
+    for q in questions or []:
+        raw = getattr(q, "intent_elements_json", "") or ""
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else (raw if isinstance(raw, dict) else {})
+        except Exception:
+            data = {}
+        for k in elements:
+            v = data.get(k) if isinstance(data, dict) else None
+            vals = v if isinstance(v, list) else ([v] if v else [])
+            for x in vals:
+                x = str(x).strip()
+                if x and x not in elements[k]:
+                    elements[k].append(x)
+    el_txt = "；".join(f"{k}={'/'.join(v)}" for k, v in elements.items() if v) or "（问题库未提供，可从问题文本自然推断）"
+    return (f"本次意图维度：{label}（{d}）\n"
+            f"内容形态：{form}\n"
+            f"建议发布渠道（来自视频渠道矩阵，平台不在系统内时仅作参考）：{channels}\n"
+            f"意图要素：{el_txt}\n"
+            f"五维写作要求：{rule}\n"
+            "注意：五维写法是在平台规范与 GEO 写作效果规范之下的补充；与平台格式/篇幅冲突时，平台格式与事实红线优先。")
+
+
 def build_write_prompt(product, persona_block: str, platform: dict, questions,
-                       extra: str = "", strategy: dict = None) -> str:
-    """组装文章生成 Prompt（v2：平台规范 + GEO 可抽取块/答案前置/自包含句 + 原有事实红线）。"""
+                       extra: str = "", strategy: dict = None, dimension: str = "") -> str:
+    """组装文章生成 Prompt（v2.3：平台规范 + 五维意图词 + GEO 可抽取块/答案前置/自包含句 + 原有事实红线）。"""
     return (WRITE_PROMPT
             .replace("__PLATFORM_NAME__", platform["name"])
             .replace("__PERSONA__", persona_block)
+            .replace("__INTENT_DIMENSION__", format_dimension_brief(dimension, questions))
             .replace("__PRODUCT__", build_product_context(product, verified_only=True))
             .replace("__QUESTIONS__", _questions_block(questions))
             .replace("__STRATEGY__", format_strategy_brief(strategy or {}))
@@ -342,6 +400,14 @@ def format_strategy_brief(strategy: dict) -> str:
         lines.append("【建议选题方向（优先回应，但只能基于已核验事实）】")
         for t in topics[:6]:
             lines.append(f"- {t.get('topic', '')}（{t.get('reason', '')}）")
+    src = strategy.get("source_structure") or {}
+    if src:
+        bt = src.get("by_type") or {}
+        gaps = src.get("gaps") or []
+        lines.append(f"【信源结构（仅作渠道/信源参考，不是商品事实）】自有/官方 {bt.get('owned', 0)} 条、"
+                     f"第三方 {bt.get('third_party', 0)} 条、UGC/平台 {bt.get('ugc', 0)} 条")
+        for g in gaps:
+            lines.append(f"- 信源缺口：{g.get('title', '')} → {g.get('action', '')}")
     return "\n".join(lines) if lines else "（暂无 AI 分析 / 发布历史数据）"
 
 
@@ -367,7 +433,9 @@ def _questions_block(questions) -> str:
     lines = []
     for i, q in enumerate(questions, 1):
         adv = f"（对应本品优势：{q.advantage}）" if getattr(q, "advantage", "") else ""
-        lines.append(f"{i}. [{q.intent}] {q.question}{adv}")
+        d = question_miner.effective_dimension(q)
+        dim_txt = f"/{question_miner.DIMENSION_LABELS.get(d, d)}" if d else ""
+        lines.append(f"{i}. [{q.intent}{dim_txt}] {q.question}{adv}")
     return "\n".join(lines) if lines else "（无）"
 
 
@@ -416,8 +484,8 @@ def _parse_article(content: str) -> dict:
 
 
 def llm_write(product, persona_block: str, platform: dict, questions, extra: str = "",
-              strategy: dict = None) -> dict:
-    prompt = build_write_prompt(product, persona_block, platform, questions, extra, strategy)
+              strategy: dict = None, dimension: str = "") -> dict:
+    prompt = build_write_prompt(product, persona_block, platform, questions, extra, strategy, dimension)
     content = llm._post_chat(
         [
             {"role": "system", "content": "你是严谨的 GEO 内容创作专家，只依据给定的已核验商品知识库写作，只输出严格 JSON。"},
@@ -431,7 +499,8 @@ def llm_write(product, persona_block: str, platform: dict, questions, extra: str
 
 # ---------------------------------------------------------------- 规则兜底（未配置 LLM，仅已核验事实）
 
-def rule_write(product, persona: dict, platform: dict, questions, strategy: dict = None) -> dict:
+def rule_write(product, persona: dict, platform: dict, questions, strategy: dict = None,
+               dimension: str = "") -> dict:
     brand = product.brand or ""
     model = product.model or ""
     name = product.name or "这款电风扇"
@@ -455,6 +524,11 @@ def rule_write(product, persona: dict, platform: dict, questions, strategy: dict
     price = f"{vprice} 元" if vprice else ""
     price_cn = f"售价 {price}，" if price else ""
     price_tail = f"价格 {price}，" if price else "价格以官方页面为准，"
+    dim = str(dimension or "").strip()
+    if dim not in question_miner.INTENT_DIMENSIONS:
+        dim = question_miner.dominant_dimension(questions) or "task"
+    dim_label = question_miner.DIMENSION_LABELS.get(dim, dim)
+    q1 = (getattr(questions[0], "question", "") or "").strip() if questions else ""
 
     if platform["key"] in ("xiaohongshu", "douyin"):
         title = f"{persona['name']}必看｜{title_base}已核验参数分享"
@@ -485,13 +559,56 @@ def rule_write(product, persona: dict, platform: dict, questions, strategy: dict
             f"二、适合哪些家庭\n{persona['name']}，{persona['desc']}。\n\n"
             f"三、购买建议\n{price_tail}下单前建议把没写明的信息向客服确认清楚。"
         )
+
+    # v0.8：五维意图词标题与段落（只复述已核验参数；不编造）
+    platform_phrase = {
+        "zhihu": "知乎参数对比解析", "smzdm": "什么值得买参数速览",
+        "toutiao": "今日头条大白话解读", "wechat": "公众号选购指南",
+        "bilibili": "B站视频脚本参数拆解", "douyin": "抖音口播解读",
+        "xiaohongshu": "小红书避坑分享",
+    }.get(platform.get("key"), f"{platform.get('name') or '参数'}解读")
+    if q1:
+        title = f"{q1}｜{title_base} {dim_label}·{platform_phrase}"
+    if dim == "task":
+        body += (
+            f"\n\n五、操作步骤（按官方说明执行）\n"
+            f"1. 先确认 {title_base} 的已核验参数与适用场景：{fact_text}；\n"
+            "2. 按官方说明书/客服指引操作，涉及拆装/用电时先断电并确认安全；\n"
+            "3. 操作后逐项检查；与说明不符就停止并联系官方售后，不按未核验经验操作。"
+        )
+    elif dim == "scene":
+        body += (
+            f"\n\n场景说明\n{q1 or '目标场景'}：{title_base} 的已核验参数为：{fact_text}。"
+            f"在 {persona['name']} 关心的 {persona['care']} 场景下，请按上述参数与适用边界判断；"
+            "官方未标注的信息建议向客服确认。"
+        )
+    elif dim == "comparison":
+        rows = [f"| {f.split('：', 1)[0]} | {f.split('：', 1)[1] if '：' in f else ''} |" for f in facts[:6]]
+        body += (
+            "\n\n对比 / 决策清单（仅本品已核验信息）\n"
+            "| 维度 | 已核验信息 |\n|---|---|\n" + "\n".join(rows) +
+            "\n\n竞品/未提供参数不做编造；请按已标注参数、测试条件与预算/场景做决策，缺失项向客服确认。"
+        )
+    elif dim == "emotion":
+        body += (
+            "\n\n先别着急，可按以下方式排查 / 处理：\n"
+            f"1. 对照已核验参数确认使用方式与适用场景：{fact_text}；\n"
+            "2. 检查电源、摆放与官方说明；仍无法解决就联系官方售后或专业人员；\n"
+            "3. 不把未核验的故障原因、维修价格或故障率当作事实。"
+        )
+    elif dim == "result":
+        body += (
+            f"\n\n结果与判断\n{title_base} 的已核验参数为：{fact_text}。"
+            "选购结果判断请以官方参数、测试条件与来源为准；本模板不编造销量、排名、获奖或案例，"
+            "官方未提供的信息建议向客服确认。"
+        )
     tags = [x for x in [(product.brand or ""), (product.model or ""), (product.category or "电风扇"), "选购指南"] if x]
     dedup_tags = []
     for t in tags:
         if t not in dedup_tags:
             dedup_tags.append(t)
     return {
-        "title": title[:150], "summary": f"{title_base} 已核验参数速览与适用人群解读",
+        "title": title[:150], "summary": f"{title_base} 已核验参数速览（{dim_label}·{question_miner.DIMENSION_CONTENT_FORMS.get(dim, '')}）",
         "body": body, "tags": dedup_tags,
         "cover_text": title[:60], "covered_questions": [q.question for q in questions[:5]],
         "facts_used": [{"key": f.split("：", 1)[0], "value": f.split("：", 1)[1]} for f in facts[:10] if "：" in f],

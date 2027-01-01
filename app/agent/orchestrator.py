@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 from ..db import SessionLocal
 from ..models import CollectionJob, ContentArticle, Product
-from . import content_writer, geo_strategy, skills, subagents
+from . import content_writer, geo_strategy, question_miner, skills, subagents
 
 ORCHESTRATOR = skills.ORCHESTRATOR
 
@@ -130,6 +130,7 @@ def run_content_job(job_id: int):
         check = ctx["check"]
         compliance = ctx["compliance"]
         ticket = ctx.get("review_ticket") or {}
+        dim = ctx.get("intent_dimension") or question_miner.dominant_dimension(selected)
         now = _now()
         total_ms = int((time.time() - started) * 1000)
 
@@ -144,7 +145,12 @@ def run_content_job(job_id: int):
             "persona_reason": f"{persona['label']}：{persona['desc']}",
             "platform_reason": ctx["platform_reason"],
             "platform_auto": ctx["platform_auto"],
-            "target_questions": [{"id": q.id, "intent": q.intent, "question": q.question} for q in selected],
+            "intent_dimension": dim,
+            "intent_dimension_label": question_miner.DIMENSION_LABELS.get(dim, dim),
+            "content_form": question_miner.DIMENSION_CONTENT_FORMS.get(dim, ""),
+            "channel_suggestion": question_miner.DIMENSION_CHANNELS.get(dim, ""),
+            "target_questions": [{"id": q.id, "intent": q.intent, "dimension": question_miner.effective_dimension(q),
+                                  "question": q.question} for q in selected],
             "covered_question_ids": check["covered_question_ids"],
             "facts_used": check["facts_used"],
             "warnings": check["warnings"],

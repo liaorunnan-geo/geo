@@ -1533,6 +1533,9 @@
       const comps = st.competitors || [], reasons = st.competitor_reasons || [], cits = st.citations || [];
       const miss = st.missing_info || [], topics = st.topics || [], tasks = gaps.tasks || [];
       const ch = (st.channel_strategy || {});
+      const ss = st.source_structure || {};
+      const ssBy = ss.by_type || {};
+      const ssGaps = ss.gaps || [];
       box.innerHTML =
         '<div class="cat-head"><h3>GEO 策略上下文 · AI 竞品 / 引用 / 公开信息缺口 / 资料补充任务</h3>' +
         '<span class="muted small">来自 ' + esc(String(st.runs_used || 0)) + ' 条 AI 推荐分析 · 用于选题与渠道策略；缺口禁止编造</span></div>' +
@@ -1544,7 +1547,8 @@
             (cits.length ? '<ul class="ai-ul">' + cits.slice(0, 5).map((c) => '<li>' + esc(c.site || '') + '：' + (c.url ? '<a href="' + esc(c.url) + '" target="_blank" rel="noopener">' + esc((c.title || c.url).slice(0, 36)) + '</a>' : esc((c.title || '').slice(0, 36))) + '（' + esc(String(c.count)) + ' 次）</li>').join('') + '</ul>' : '<div class="muted small">暂无引用数据</div>') + '</div>' +
           '<div class="ai-block"><div class="ai-block-title">我方公开信息缺口（' + miss.length + '）</div>' +
             (miss.length ? '<div class="muted small">' + miss.slice(0, 8).map((m) => '<span class="tag-chip">' + esc(m) + '</span>').join(' ') + '</div>' : '<div class="muted small">暂无缺口记录</div>') +
-            '<div class="muted small" style="margin-top:6px">渠道策略首选：' + esc((((ch.top || {}).name) || '-')) + '（' + (ch.signals_applied ? '已结合历史信号' : '冷启动按人群顺位') + '）</div></div>' +
+            '<div class="muted small" style="margin-top:6px">渠道策略首选：' + esc((((ch.top || {}).name) || '-')) + '（' + (ch.signals_applied ? '已结合历史信号' : '冷启动按人群顺位') + (ch.dimension_label ? '；意图维度：' + esc(ch.dimension_label) : '') + '）</div>' +
+            '<div class="muted small" style="margin-top:4px">信源结构：自有/官方 ' + esc(String(ssBy.owned || 0)) + ' · 第三方 ' + esc(String(ssBy.third_party || 0)) + ' · UGC ' + esc(String(ssBy.ugc || 0)) + (ssGaps.length ? '；缺口：' + ssGaps.map((g) => esc(g.title)).join('；') : '') + '</div></div>' +
           '<div class="ai-block"><div class="ai-block-title">资料补充任务（' + tasks.length + '）</div>' +
             (tasks.length ? '<ul class="ai-ul gap-list">' + tasks.slice(0, 8).map((t) =>
               '<li><span class="tag ' + (t.status === 'resolved' ? 'verified' : '') + '">' + esc(t.status) + '</span> ' + esc(t.title) +
@@ -2278,7 +2282,7 @@
     const av = data.available || {};
     const prodOpts = prods.map((p) => '<option value="' + p.id + '"' + (String(p.id) === String(EFFECT_FILTER.productId) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.name) + '</option>').join('');
     const engOpts = '<option value="">全部 AI 平台</option>' + (av.engines || []).map((e) => '<option value="' + esc(e) + '"' + (EFFECT_FILTER.engine === e ? ' selected' : '') + '>' + esc(e) + '</option>').join('');
-    const qOpts = '<option value="">全部问题</option>' + (av.questions || []).map((q) => '<option value="' + q.id + '"' + (String(EFFECT_FILTER.questionId) === String(q.id) ? ' selected' : '') + '>#' + q.id + ' [' + esc(q.intent) + '] ' + esc(q.question.slice(0, 26)) + '</option>').join('');
+    const qOpts = '<option value="">全部问题</option>' + (av.questions || []).map((q) => '<option value="' + q.id + '"' + (String(EFFECT_FILTER.questionId) === String(q.id) ? ' selected' : '') + '>#' + q.id + ' [' + esc(q.intent) + (q.intent_dimension_label ? '/' + esc(q.intent_dimension_label) : '') + '] ' + esc(q.question.slice(0, 26)) + '</option>').join('');
     const chOpts = '<option value="">全部渠道</option>' + (av.channels || []).map((c) => '<option value="' + esc(c.key) + '"' + (EFFECT_FILTER.channel === c.key ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
     const pubOpts = '<option value="">按发布时间自动切分</option>' + (av.publications || []).map((p) => '<option value="' + p.id + '"' + (String(EFFECT_FILTER.publicationId) === String(p.id) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.platform_label || p.platform) + ' · ' + esc(p.status) + '</option>').join('');
 
@@ -2286,8 +2290,33 @@
     const meas = data.measurement || {};
     const mcomp = meas.comparison || {};
     const cov = data.coverage || {};
+    const bd = data.dimension_breakdown || {};
+    const bdBy = bd.by_dimension || {};
+    const bdBase = bdBy.baseline || {}, bdPost = bdBy.post || {}, bdCmp = bdBy.comparison || {};
+    const qCounts = bd.question_counts || {};
+    const sov = data.sov || {};
+    const traffic = data.ai_traffic || {};
+    const ciLine = (agg, k) => {
+      const c = ((agg || {}).ci95 || {})[k];
+      return (c && c[0] !== null && c[0] !== undefined) ? '<div class="muted small">95%CI ' + effPct(c[0]) + '–' + effPct(c[1]) + '</div>' : '';
+    };
     const covRows = (cov.by_platform || []).map((x) =>
       '<tr><td>' + esc(x.platform_label || x.platform) + '</td><td>' + esc(String(x.published || 0)) + '</td><td>' + esc(String(x.indexed || 0)) + '</td><td>' + esc(String(x.cited || 0)) + '</td></tr>').join('');
+    const covSourceRows = (cov.by_source_type || []).map((x) =>
+      '<tr><td>' + esc(x.source_type === 'owned' ? '自有/官方' : (x.source_type === 'third_party' ? '第三方' : (x.source_type === 'ugc' ? 'UGC/平台' : x.source_type))) + '</td><td>' + esc(String(x.published || 0)) + '</td><td>' + esc(String(x.indexed || 0)) + '</td><td>' + esc(String(x.cited || 0)) + '</td><td>' + effPct(x.index_rate) + '</td><td>' + effPct(x.citation_rate) + '</td></tr>').join('');
+    const dimLabelMap = {}; INTENT_DIMENSIONS.forEach(([k, l]) => { dimLabelMap[k] = l; }); dimLabelMap.unknown = '未匹配';
+    const dimRows = INTENT_DIMENSIONS.map(([k]) => k).concat(['unknown']).map((k) => {
+      const b = bdBase[k] || {}, p2 = bdPost[k] || {}, cmp = bdCmp[k] || {};
+      if (!(bdBase[k] || bdPost[k] || cmp.baseline || qCounts[k])) return '';
+      const bUse = cmp.baseline || b, pUse = cmp.post || p2;
+      const d = cmp.delta || {};
+      return '<tr><td><b>' + esc(dimLabelMap[k] || k) + '</b></td><td>' + esc(String(qCounts[k] || 0)) + '</td>' +
+        '<td>' + esc(String((cmp.sample_size || {}).baseline !== undefined ? cmp.sample_size.baseline : b.sample_size || 0)) + '</td>' +
+        '<td>' + esc(String((cmp.sample_size || {}).post !== undefined ? cmp.sample_size.post : p2.sample_size || 0)) + '</td>' +
+        '<td>' + effPct((bUse.rates || {}).model_mention_rate) + ' → ' + effPct((pUse.rates || {}).model_mention_rate) + ' ' + (cmp.delta ? effDeltaPp(d.model_mention_rate) : '—') + '</td>' +
+        '<td>' + effPct((bUse.rates || {}).positive_rate) + ' → ' + effPct((pUse.rates || {}).positive_rate) + ' ' + (cmp.delta ? effDeltaPp(d.positive_rate) : '—') + '</td>' +
+        '<td>' + effPct((bUse.rates || {}).content_citation_rate) + ' → ' + effPct((pUse.rates || {}).content_citation_rate) + ' ' + (cmp.delta ? effDeltaPp(d.content_citation_rate) : '—') + '</td></tr>';
+    }).join('');
     const use = comp.available ? comp.post : post, baseUse = comp.available ? comp.baseline : prep;
     const defs = data.metric_definitions || [];
     const cards = defs.map((d) => {
@@ -2310,8 +2339,8 @@
         : ('n=' + esc(String(p2.sample_size || 0)));
       return '<tr><td><b>' + esc(d.label) + '</b></td>' +
         '<td class="small muted">' + esc(d.formula) + '<br>' + esc(d.n_field) + '</td>' +
-        '<td>' + effPct((b.rates || {})[d.key]) + '<div class="muted small">' + (d.key === 'param_accuracy' ? ('参数陈述 ' + esc(String(b.param_claims_total || 0)) + ' 条') : ('n=' + esc(String(b.sample_size || 0)))) + '</div></td>' +
-        '<td>' + effPct((p2.rates || {})[d.key]) + '<div class="muted small">' + extra(d.key) + '</div></td>' +
+        '<td>' + effPct((b.rates || {})[d.key]) + '<div class="muted small">' + (d.key === 'param_accuracy' ? ('参数陈述 ' + esc(String(b.param_claims_total || 0)) + ' 条') : ('n=' + esc(String(b.sample_size || 0)))) + '</div>' + ciLine(b, d.key) + '</td>' +
+        '<td>' + effPct((p2.rates || {})[d.key]) + '<div class="muted small">' + extra(d.key) + '</div>' + ciLine(p2, d.key) + '</td>' +
         '<td>' + (comp.available ? effDeltaPp((comp.delta || {})[d.key]) : '—') + '</td></tr>';
     }).join('');
 
@@ -2321,6 +2350,7 @@
       return '<tr><td class="small">' + fmtTime(t.created_at) + '</td>' +
         '<td><span class="tag-soft">' + (t.phase === 'post' ? '发布后' : '基线') + '</span></td>' +
         '<td>' + esc(t.engine) + '</td>' +
+        '<td>' + esc(t.intent_dimension_label || t.intent_dimension || '—') + '</td>' +
         '<td>第 ' + esc(String(t.sample_index || 1)) + ' 次</td>' +
         '<td class="small">' + esc(t.question) + '</td>' +
         '<td>' + yn(m.brand_mentioned) + '</td><td>' + yn(m.model_mentioned) + '</td>' +
@@ -2378,7 +2408,36 @@
         '</div>' +
         (covRows ? '<div class="tbl-wrap" style="margin-top:8px"><table class="tbl"><thead><tr><th>平台</th><th>已发布 URL</th><th>已收录</th><th>被 AI 引用</th></tr></thead><tbody>' + covRows + '</tbody></table></div>'
           : '<div class="empty-card">暂无已发布链接。先在发布中心完成发布并回填链接；收录状态请在下方「收录监测」录入。</div>') +
+        (covSourceRows ? '<div class="tbl-wrap" style="margin-top:8px"><table class="tbl"><thead><tr><th>来源类型</th><th>已发布 URL</th><th>已收录</th><th>被 AI 引用</th><th>收录率</th><th>引用率</th></tr></thead><tbody>' + covSourceRows + '</tbody></table></div>' : '') +
       '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>按五维意图词拆分</h3><span class="muted small">' + esc(bd.note || '') + '</span></div>' +
+        (dimRows ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>意图维度</th><th>问题数</th><th>基线 n</th><th>发布后 n</th><th>型号提及 基线→发布后</th><th>正向推荐 基线→发布后</th><th>我方内容引用 基线→发布后</th></tr></thead><tbody>' + dimRows + '</tbody></table></div>'
+          : '<div class="empty-card">暂无五维拆分样本；请确保问题带五维分类并录入 AI 复测。</div>') +
+      '</section>' +
+      (function () {
+        const b = sov.baseline || {}, p2 = sov.post || {}, c = sov.comparison || null;
+        const delta = (c && c.delta !== null && c.delta !== undefined) ? ((c.delta > 0 ? '+' : '') + (Math.round(c.delta * 1000) / 10).toFixed(1) + 'pp') : '—';
+        const comps = (p2.competitors_top || []).slice(0, 6).map((x) => esc(x.name) + ' ' + x.count).join(' / ') || '—';
+        return '<section class="card">' +
+          '<div class="cat-head"><h3>竞争声量 SOV</h3><span class="muted small">目标品牌提及 ÷（目标品牌提及 + 竞品品牌出现次数）· 基线 ' + effPct(b.sov) + ' / 发布后 ' + effPct(p2.sov) + ' / 变化 ' + esc(delta) + '</span></div>' +
+          '<div class="muted small">基线：目标 ' + esc(String(b.target_mentions || 0)) + ' 次，竞品 ' + esc(String(b.competitor_mentions || 0)) + ' 次；发布后：目标 ' + esc(String(p2.target_mentions || 0)) + ' 次，竞品 ' + esc(String(p2.competitor_mentions || 0)) + ' 次</div>' +
+          '<div class="muted small" style="margin-top:4px">发布后出现的竞品：' + comps + '</div></section>';
+      })() +
+      (function () {
+        const t = traffic.totals || {};
+        const tRows = (traffic.records || []).slice().reverse().map((r) =>
+          '<tr><td>' + esc(r.traffic_date) + '</td><td>' + esc(r.engine) + '</td><td>' + esc(String(r.visits)) + '</td><td>' + esc(String(r.leads)) + '</td><td>' + esc(String(r.orders)) + '</td><td>' + esc(String(r.revenue)) + '</td><td class="small">' + esc(r.note || '') + ' <button class="btn btn-sm btn-del-traffic" data-id="' + r.id + '">删除</button></td></tr>').join('');
+        const engineOpts = ['豆包', 'DeepSeek', 'Kimi', '腾讯元宝', '文小言', 'ChatGPT', 'Perplexity', 'Google', 'Bing', '其他'].map((e) => '<option>' + e + '</option>').join('');
+        return '<section class="card"><div class="cat-head"><h3>AI 流量 / 转化归因</h3><span class="muted small">录入来自 AI 引擎的访问/线索/订单（GA4、服务器日志或客服登记）· 访问 ' + esc(String(t.visits || 0)) + ' · 线索 ' + esc(String(t.leads || 0)) + ' · 订单 ' + esc(String(t.orders || 0)) + ' · 收入 ' + esc(String(t.revenue || 0)) + ' · 线索率 ' + effPct(t.lead_rate) + ' · 线索→订单 ' + effPct(t.order_rate) + '</span></div>' +
+          '<div class="ev-add" style="margin-top:8px">' +
+            '<input type="date" id="traffic-date"><select id="traffic-engine">' + engineOpts + '</select>' +
+            '<input id="traffic-visits" type="number" min="0" placeholder="访问"><input id="traffic-leads" type="number" min="0" placeholder="线索"><input id="traffic-orders" type="number" min="0" placeholder="订单"><input id="traffic-revenue" type="number" min="0" step="0.01" placeholder="收入">' +
+            '<input id="traffic-note" placeholder="备注"><button class="btn btn-sm btn-primary" id="btn-add-traffic">添加 AI 流量记录</button>' +
+          '</div>' +
+          (tRows ? '<div class="tbl-wrap" style="margin-top:8px"><table class="tbl"><thead><tr><th>日期</th><th>引擎</th><th>访问</th><th>线索</th><th>订单</th><th>收入</th><th>备注/操作</th></tr></thead><tbody>' + tRows + '</tbody></table></div>' : '<div class="muted small" style="margin-top:8px">暂无 AI 流量记录</div>') +
+        '</section>';
+      })() +
       '<section class="card">' +
         '<div class="cat-head"><h3>收录监测 · 渠道内容收录情况</h3><span class="muted small">用于平台推荐信号（收录/未收录）与闭环反馈</span></div>' +
         '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>检查时间</th><th>渠道</th><th>链接</th><th>收录状态</th><th>监测引擎</th><th>备注</th></tr></thead><tbody id="eff-monitor-body"><tr><td colspan="6" class="muted small">加载中…</td></tr></tbody></table></div>' +
@@ -2401,7 +2460,7 @@
       '</section>' +
       '<section class="card">' +
         '<div class="cat-head"><h3>AI 复测趋势（发布前基线 → 发布后复测）</h3><span class="muted small">共 ' + (data.trend || []).length + ' 条分析记录</span></div>' +
-        (trendRows ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>阶段</th><th>AI 平台</th><th>采样</th><th>问题</th><th>品牌提及</th><th>型号提及</th><th>正向</th><th>负面</th><th>首位</th><th>官方引用</th><th>我方内容引用</th><th>参数准确率</th></tr></thead><tbody>' + trendRows + '</tbody></table></div>'
+        (trendRows ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>阶段</th><th>AI 平台</th><th>五维</th><th>采样</th><th>问题</th><th>品牌提及</th><th>型号提及</th><th>正向</th><th>负面</th><th>首位</th><th>官方引用</th><th>我方内容引用</th><th>参数准确率</th></tr></thead><tbody>' + trendRows + '</tbody></table></div>'
           : '<div class="empty-card">暂无 AI 分析记录。请先到「AI 推荐分析」录入基线回答与发布后复测回答（相同问题集），系统会自动对比。</div>') +
       '</section>';
 
@@ -2474,6 +2533,26 @@
         if (box) box.innerHTML = '<span class="art-warn-flag">审计失败：' + esc(e.message) + '</span>';
       } finally { btn.disabled = false; btn.textContent = '开始审计'; }
     });
+    const bTraffic = $('#btn-add-traffic');
+    if (bTraffic) bTraffic.addEventListener('click', async () => {
+      try {
+        await api('/ai-traffic', { method: 'POST', body: {
+          product_id: Number(EFFECT_FILTER.productId),
+          engine: $('#traffic-engine').value,
+          traffic_date: ($('#traffic-date').value || ''),
+          visits: Number($('#traffic-visits').value || 0),
+          leads: Number($('#traffic-leads').value || 0),
+          orders: Number($('#traffic-orders').value || 0),
+          revenue: Number($('#traffic-revenue').value || 0),
+          note: ($('#traffic-note').value || '').trim(),
+        } });
+        toast('已添加 AI 流量记录'); rerender();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    $$('.btn-del-traffic', $('#app')).forEach((b) => b.addEventListener('click', async () => {
+      try { await api('/ai-traffic/' + b.dataset.id, { method: 'DELETE' }); toast('已删除'); rerender(); }
+      catch (e) { toast(e.message, 'err'); }
+    }));
   }
 
   /* ---------------- 信源库（v0.8） ---------------- */

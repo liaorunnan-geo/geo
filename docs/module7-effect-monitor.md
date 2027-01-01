@@ -72,3 +72,12 @@
 - 输出 0~100 分、A~D 等级、逐项 status（pass/warn/fail/info）、详情与整改建议；拒绝 localhost/内网 IP；
 - 效果页新增「站点 / 官方页 GEO 就绪度审计」卡片，输入官网/官方参数页 URL 即可审计；
 - 回归：`tests/test_site_audit.py`（全通过 100 分、GPTBot 被禁、noindex、无 JSON-LD、内网 URL 400、抓取失败）。
+
+## 7. v0.9：置信区间、SOV、五维拆分、AI 流量归因（2027-01-02）
+
+- **Wilson 95% 置信区间**：`aggregate_runs` 新增 `ci95`（7 个比例指标 + param_accuracy）；效果页对比表每个比率下显示 `95%CI`；
+- **竞争声量 SOV**：`compute_sov(runs, product)`：目标品牌提及次数 ÷（目标品牌提及 + 竞品品牌出现次数，按 run 去重）；`overview.sov = {baseline, post, comparison{baseline,post,delta}}`；效果页新增 SOV 卡片（含竞品 Top）；
+- **按五维意图词拆分**：`overview.dimension_breakdown = {by_dimension:{baseline,post,comparison}, question_counts, labels, note}`；AI 记录按 `question_id` 或问题文本匹配归类（未匹配 unknown）；效果页新增五维拆分表（问题数、n、型号提及/正向/我方引用 基线→发布后+delta）；trend 每条带 `intent_dimension(_label)`；问题下拉带五维标签；
+- **AI 流量/转化归因**：新表 `ai_traffic_records`（product_id/engine/referrer/traffic_date/visits/leads/orders/revenue/note）；接口 `POST /api/ai-traffic`、`GET /api/ai-traffic?product_id=&engine=&date_from=&date_to=`、`DELETE /api/ai-traffic/{id}`；`overview.ai_traffic` 输出 totals（访问/线索/订单/收入/线索率/线索→订单率）、by_engine、records（沿用 overview 时间筛选）；效果页新增录入表单与记录表；
+- **coverage.by_source_type**：`compute_coverage(..., sources)` 按 `geo_sources` 匹配 publication_id/URL 归类 owned/third_party/ugc（未登记默认 ugc），输出各类型发布/收录/引用/率；
+- 测试：`tests/test_v09_geo_metrics.py::test_effect_dimension_sov_ci_and_traffic`、`test_sov_wilson_and_coverage_by_source_type_units`；全量 **88 passed**。

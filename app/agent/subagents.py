@@ -9,7 +9,7 @@ import os
 from ..models import UserQuestion
 from ..templates import PERSONA_MAP, PERSONAS, PLATFORM_MAP
 from . import content_writer as cw
-from . import llm, skills
+from . import llm, question_miner, skills
 
 
 def _log(ctx, msg: str):
@@ -43,6 +43,28 @@ def run_persona_agent(ctx: dict) -> dict:
     return {"skill": skill, "summary": f"人群「{parsed['label']}」：{desc}｜最关心：{parsed['care']}"}
 
 
+def _peek_questions(db, product, options: dict) -> list:
+    """与问题策划子Agent 相同的选择规则（用于平台策略提前感知意图维度，不写日志）。"""
+    all_qs = db.query(UserQuestion).filter(UserQuestion.product_id == product.id).all()
+    qids = options.get("question_ids") or []
+    if qids:
+        want = []
+        for x in qids:
+            try:
+                want.append(int(x))
+            except Exception:
+                pass
+        by_id = {q.id: q for q in all_qs}
+        selected = [by_id[i] for i in want if i in by_id]
+        if selected:
+            return selected
+        return sorted(all_qs, key=lambda q: (-(q.priority or 0), q.id or 0))[:5]
+    keys = sorted([q for q in all_qs if q.is_key], key=lambda q: (-(q.priority or 0), q.id or 0))
+    if keys:
+        return keys
+    return sorted(all_qs, key=lambda q: (-(q.priority or 0), q.id or 0))[:5]
+
+
 # ---------------------------------------------------------------- 2) 平台策略
 
 def run_platform_agent(ctx: dict) -> dict:
@@ -57,9 +79,12 @@ def run_platform_agent(ctx: dict) -> dict:
     skill = _pick(ctx, "platform_strategist", query)
 
     custom = options.get("custom_persona", "") if persona["key"] == "custom" else ""
+    peek = _peek_questions(ctx["db"], ctx["product"], options)
+    dim = question_miner.dominant_dimension(peek)
+    ctx["intent_dimension"] = dim
     rec = cw.recommend_platforms(
         "custom" if persona["key"] == "custom" else persona["key"], custom_text=custom,
-        signals=ctx.get("platform_signals"),
+        signals=ctx.get("platform_signals"), dimension=dim,
     )
     top = rec["top"]
     if req and req in PLATFORM_MAP:
@@ -77,7 +102,9 @@ def run_platform_agent(ctx: dict) -> dict:
     ctx["platform"] = platform
     ctx["platform_auto"] = auto
     ctx["platform_reason"] = reason
-    return {"skill": skill, "summary": summary}
+    dim_txt = (f"｜意图维度：{question_miner.DIMENSION_LABELS.get(dim, dim)}"
+               f"（建议渠道：{question_miner.DIMENSION_CHANNELS.get(dim, '')}）") if dim else ""
+    return {"skill": skill, "summary": summary + dim_txt}
 
 
 # ---------------------------------------------------------------- 3) 问题策划
@@ -118,6 +145,7 @@ def run_question_agent(ctx: dict) -> dict:
         raise RuntimeError("该商品还没有用户问题，请先在商品详情页「AI 挖掘问题」或手动添加问题，再生成文章")
 
     ctx["questions"] = selected
+    ctx["intent_dimension"] = question_miner.dominant_dimension(selected)
     names = " / ".join(q.question[:20] for q in selected[:3]) + ("…" if len(selected) > 3 else "")
     return {"skill": skill, "summary": f"纳入 {len(selected)} 个用户问题：{names}"}
 
@@ -131,6 +159,8 @@ def run_writing_agent(ctx: dict) -> dict:
     questions = ctx["questions"]
     extra = (ctx["options"].get("extra") or "").strip()
     llm_ok = llm.llm_configured()
+    dim = ctx.get("intent_dimension") or question_miner.dominant_dimension(questions)
+    dim_label = question_miner.DIMENSION_LABELS.get(dim, dim)
 
     query = (f"平台写作 生成文章 {platform['name']} {platform['key']} "
              f"{platform['style'][:40]} {platform['length']} 人群 {persona['label']}")
@@ -143,28 +173,28 @@ def run_writing_agent(ctx: dict) -> dict:
     if skill["id"] == "writing_rule_fallback" or not llm_ok:
         if not llm_ok:
             _log(ctx, "  未配置 LLM_API_KEY → 按「规则模板兜底写作」生成（仅复述知识库参数）")
-        raw = cw.rule_write(product, base_persona, platform, questions)
+        raw = cw.rule_write(product, base_persona, platform, questions, dimension=dim)
         source = "rule"
     else:
         model = os.getenv("LLM_MODEL") or "deepseek-chat"
         block = cw._norm_persona_block(persona["label"], persona["desc"], persona["traits"], persona["care"])
         _log(ctx, f"  调用 LLM（{model}）按技能「{skill['name']}」写作，目标篇幅 {platform['length']}…")
         try:
-            raw = cw.llm_write(product, block, platform, questions, extra, strategy=ctx.get("strategy"))
+            raw = cw.llm_write(product, block, platform, questions, extra, strategy=ctx.get("strategy"), dimension=dim)
             _log(ctx, f"  LLM 返回文章《{raw['title']}》，正文 {cw._count_words(raw['body'])} 字")
             if raw.get("replaced_internal"):
                 _log(ctx, "  已将正文中的内部用语「知识库」自动替换为「官方资料」")
         except Exception as e:
             _log(ctx, f"  LLM 写作失败 → 内容写作子Agent 重新检索技能库切换兜底：{e}")
             skill = _pick(ctx, "content_writer", "规则模板兜底 规则 无模型 rule 回退")
-            raw = cw.rule_write(product, base_persona, platform, questions)
+            raw = cw.rule_write(product, base_persona, platform, questions, dimension=dim)
             source = "rule"
 
     ctx["raw"] = raw
     ctx["source"] = source
     return {
         "skill": skill,
-        "summary": f"文章《{raw['title']}》{cw._count_words(raw['body'])} 字（{'LLM 生成' if source == 'llm' else '规则模板兜底'}）",
+        "summary": f"文章《{raw['title']}》{cw._count_words(raw['body'])} 字（{'LLM 生成' if source == 'llm' else '规则模板兜底'}｜{dim_label}）",
     }
 
 

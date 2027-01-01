@@ -40,6 +40,7 @@ from .agent import (
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
     AiAnalysisRun,
+    AiTrafficRecord,
     AuditLog,
     CollectionJob,
     ContentArticle,
@@ -56,7 +57,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.8.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.9.0")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -127,6 +128,7 @@ def info():
                       "/api/publish/summary", "/api/stats", "/api/geo/site-audit",
                       "/api/products/{id}/sources", "/api/products/{id}/sources/discover-from-citations",
                       "/api/products/{id}/sources/official-fixpack",
+                      "/api/ai-traffic",
                       "/api/effect/overview", "/api/effect/monitor",
                       "/api/products/{id}/content-strategy", "/api/products/{id}/gap-tasks",
                       "/api/products/{id}/conflicts", "/api/params/{id}/versions"],
@@ -1406,6 +1408,7 @@ def review_dict(r: ContentReview) -> dict:
 
 def article_dict(a: ContentArticle, product_name: str = "") -> dict:
     reviews = sorted(list(a.reviews or []), key=lambda r: r.id or 0, reverse=True)
+    meta = _j(a.meta_json, {})
     d = {
         "id": a.id, "product_id": a.product_id, "product_name": product_name or "",
         "persona": a.persona, "persona_label": a.persona_label or "",
@@ -1415,8 +1418,12 @@ def article_dict(a: ContentArticle, product_name: str = "") -> dict:
         "word_count": a.word_count or 0, "source": a.source or "llm",
         "status": a.status or "pending_review",
         "version": int(a.version or 1), "approved_version": a.approved_version,
+        "intent_dimension": meta.get("intent_dimension", ""),
+        "intent_dimension_label": meta.get("intent_dimension_label", ""),
+        "content_form": meta.get("content_form", ""),
+        "channel_suggestion": meta.get("channel_suggestion", ""),
         "fact_check": _j(a.fact_check_json, {}), "compliance": _j(a.compliance_json, {}),
-        "meta": _j(a.meta_json, {}),
+        "meta": meta,
         "reviews": [review_dict(r) for r in reviews],
         "created_at": _iso(a.created_at), "updated_at": _iso(a.updated_at),
     }
@@ -1456,6 +1463,7 @@ def _enter_review_queue(db: Session, a: ContentArticle, reviewer: str, note: str
 
 @app.get("/api/content/recommend")
 def content_recommend(persona: str = "general", custom_persona: str = "", product_id: str = "",
+                      dimension: str = "",
                       db: Session = Depends(get_db)):
     """人群 + 历史信号 → 平台推荐（v0.7：AI 引用/历史被引/收录/效果；冷启动回退原顺位规则）。"""
     if persona != "custom" and persona not in templates.PERSONA_MAP:
@@ -1463,9 +1471,17 @@ def content_recommend(persona: str = "general", custom_persona: str = "", produc
     if persona == "custom" and not custom_persona.strip():
         raise HTTPException(400, "自定义人群请填写 custom_persona 描述")
     signals = None
+    dim = (dimension or "").strip()
+    if dim and dim not in question_miner.INTENT_DIMENSIONS:
+        raise HTTPException(400, f"dimension 仅支持：{'/'.join(question_miner.INTENT_DIMENSIONS)}")
     if product_id.strip().isdigit():
-        signals = geo_strategy.platform_signals(db, int(product_id))
-    return content_writer.recommend_platforms(persona, custom_persona, signals=signals)
+        pid = int(product_id)
+        signals = geo_strategy.platform_signals(db, pid)
+        if not dim:
+            key_qs = (db.query(UserQuestion)
+                      .filter(UserQuestion.product_id == pid, UserQuestion.is_key.is_(True)).all())
+            dim = question_miner.dominant_dimension(key_qs) if key_qs else ""
+    return content_writer.recommend_platforms(persona, custom_persona, signals=signals, dimension=dim)
 
 
 @app.post("/api/products/{pid}/content/generate", status_code=201)
@@ -2546,6 +2562,61 @@ def update_gap_task(tid: int, body: schemas.GapTaskUpdate, db: Session = Depends
 
 
 # ---------------------------------------------------------------- 模块七：GEO 效果监测
+
+def _ai_traffic_dict(r: AiTrafficRecord) -> dict:
+    return {"id": r.id, "product_id": r.product_id, "engine": r.engine or "",
+            "referrer": r.referrer or "", "traffic_date": r.traffic_date or "",
+            "visits": int(r.visits or 0), "leads": int(r.leads or 0),
+            "orders": int(r.orders or 0), "revenue": round(float(r.revenue or 0), 2),
+            "note": r.note or "", "created_at": _iso(r.created_at)}
+
+
+@app.post("/api/ai-traffic", status_code=201)
+def create_ai_traffic(body: schemas.AiTrafficCreate, db: Session = Depends(get_db)):
+    """AI 流量/转化归因录入（v0.8）：来自 AI 引擎的访问/线索/订单记录，按日聚合。"""
+    _get_product_or_404(db, body.product_id)
+    engine = (body.engine or "").strip()[:32] or "豆包"
+    td = (body.traffic_date or "").strip()[:10] or utcnow().strftime("%Y-%m-%d")
+    import re as _re
+    if not _re.fullmatch(r"\d{4}-\d{2}-\d{2}", td):
+        raise HTTPException(400, "traffic_date 格式应为 YYYY-MM-DD")
+    if min(int(body.visits or 0), int(body.leads or 0), int(body.orders or 0)) < 0 or float(body.revenue or 0) < 0:
+        raise HTTPException(400, "visits/leads/orders/revenue 不能为负")
+    r = AiTrafficRecord(
+        product_id=body.product_id, engine=engine, referrer=(body.referrer or "").strip()[:256],
+        traffic_date=td, visits=int(body.visits or 0), leads=int(body.leads or 0),
+        orders=int(body.orders or 0), revenue=float(body.revenue or 0), note=(body.note or "").strip(),
+    )
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    return _ai_traffic_dict(r)
+
+
+@app.get("/api/ai-traffic")
+def list_ai_traffic(product_id: str = "", engine: str = "", date_from: str = "", date_to: str = "",
+                    db: Session = Depends(get_db)):
+    q = db.query(AiTrafficRecord)
+    if product_id.strip().isdigit():
+        q = q.filter(AiTrafficRecord.product_id == int(product_id))
+    if engine.strip():
+        q = q.filter(AiTrafficRecord.engine == engine.strip())
+    if date_from.strip():
+        q = q.filter(AiTrafficRecord.traffic_date >= date_from.strip()[:10])
+    if date_to.strip():
+        q = q.filter(AiTrafficRecord.traffic_date <= date_to.strip()[:10])
+    rows = q.order_by(AiTrafficRecord.traffic_date.desc(), AiTrafficRecord.id.desc()).limit(500).all()
+    return [_ai_traffic_dict(r) for r in rows]
+
+
+@app.delete("/api/ai-traffic/{rid}", status_code=204)
+def delete_ai_traffic(rid: int, db: Session = Depends(get_db)):
+    r = db.get(AiTrafficRecord, rid)
+    if not r:
+        raise HTTPException(404, "AI 流量记录不存在")
+    db.delete(r)
+    db.commit()
+
 
 @app.post("/api/geo/site-audit")
 def geo_site_audit(body: schemas.SiteAuditRequest):

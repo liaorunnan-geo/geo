@@ -10,9 +10,10 @@ import json
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
 
-from ..models import AiAnalysisRun, ContentArticle, ContentPublication, IndexMonitorRecord, Product, UserQuestion
+from ..models import (AiAnalysisRun, AiTrafficRecord, ContentArticle, ContentPublication, GeoSource,
+                      IndexMonitorRecord, Product, UserQuestion)
 from ..templates import PLATFORM_MAP
-from . import geo_strategy
+from . import geo_strategy, question_miner
 
 METRIC_DEFS = [
     {"key": "brand_mention_rate", "label": "品牌提及率",
@@ -92,10 +93,22 @@ def _run_metrics(r: AiAnalysisRun, published_urls: list) -> dict:
     return out
 
 
+def wilson_interval(k: int, n: int, z: float = 1.96) -> list:
+    """二项比例的 Wilson 95% 置信区间。"""
+    if not n or n <= 0:
+        return [None, None]
+    p = float(k) / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    margin = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / denom
+    return [round(max(0.0, center - margin), 4), round(min(1.0, center + margin), 4)]
+
+
 def aggregate_runs(runs: list, published_urls: list) -> dict:
     n = len(runs)
     if not n:
         return {"sample_size": 0, "counts": {}, "rates": {d["key"]: None for d in METRIC_DEFS},
+                "ci95": {d["key"]: [None, None] for d in METRIC_DEFS},
                 "param_accuracy": None, "param_claims_total": 0, "param_claims_correct": 0,
                 "param_accuracy_valid_sample": 0}
     counts = {k: 0 for k in ("brand_mentioned", "model_mentioned", "positive_recommendation",
@@ -109,9 +122,20 @@ def aggregate_runs(runs: list, published_urls: list) -> dict:
         pc_ok += m["param_claims_correct"]
     def rate(k):
         return round(counts[k] / n, 4)
+    ci95 = {
+        "brand_mention_rate": wilson_interval(counts["brand_mentioned"], n),
+        "model_mention_rate": wilson_interval(counts["model_mentioned"], n),
+        "positive_rate": wilson_interval(counts["positive_recommendation"], n),
+        "negative_rate": wilson_interval(counts["negative_mentioned"], n),
+        "first_rate": wilson_interval(counts["first_recommendation"], n),
+        "official_citation_rate": wilson_interval(counts["official_cited"], n),
+        "content_citation_rate": wilson_interval(counts["content_cited"], n),
+        "param_accuracy": wilson_interval(pc_ok, pc_total),
+    }
     return {
         "sample_size": n,
         "counts": counts,
+        "ci95": ci95,
         "rates": {
             "brand_mention_rate": rate("brand_mentioned"),
             "model_mention_rate": rate("model_mentioned"),
@@ -176,7 +200,7 @@ def compute_measurement(base_all: list, post_all: list, base_m: list, post_m: li
     }
 
 
-def compute_coverage(all_runs: list, all_pubs: list, monitors: list) -> dict:
+def compute_coverage(all_runs: list, all_pubs: list, monitors: list, sources: list = None) -> dict:
     """有效覆盖（v0.7.3）：已发布 URL → 是否被收录 → 是否被 AI 回答引用，替代只看「发布篇数」。"""
     pubs = [p for p in all_pubs if (p.status or "") == "published" and (p.url or "").strip()]
     url_items = {}
@@ -198,12 +222,21 @@ def compute_coverage(all_runs: list, all_pubs: list, monitors: list) -> dict:
         for u in set(geo_strategy.run_cited_urls(cits, list(url_items.keys()))):
             cited_hits[u] = cited_hits.get(u, 0) + 1
     rows = []
+    sources = sources or []
+
+    def source_type_for(item: dict) -> str:
+        for s in sources:
+            if (getattr(s, "publication_id", None) and s.publication_id == item.get("publication_id")) or \
+                    ((getattr(s, "url", "") or "").strip() and geo_strategy._url_match(s.url.strip(), item["url"])):
+                return getattr(s, "source_type", "") or "unknown"
+        return "ugc"   # 未登记来源的已发布内容默认按 UGC 平台统计
+
     for u, item in url_items.items():
         st = "unmonitored"
         for m in monitors_sorted:
             if (m.url or "").strip() and geo_strategy._url_match(m.url.strip(), u):
                 st = m.index_status or "unknown"
-        rows.append({**item, "index_status": st, "indexed": st == "indexed",
+        rows.append({**item, "source_type": source_type_for(item), "index_status": st, "indexed": st == "indexed",
                      "cited": cited_hits.get(u, 0) > 0, "cited_runs": cited_hits.get(u, 0)})
     by_platform = {}
     for row in rows:
@@ -216,6 +249,16 @@ def compute_coverage(all_runs: list, all_pubs: list, monitors: list) -> dict:
     total = len(rows)
     indexed = sum(1 for x in rows if x["indexed"])
     cited = sum(1 for x in rows if x["cited"])
+    by_source_type = {}
+    for row in rows:
+        key = row.get("source_type") or "unknown"
+        d = by_source_type.setdefault(key, {"source_type": key, "published": 0, "indexed": 0, "cited": 0})
+        d["published"] += 1
+        d["indexed"] += 1 if row["indexed"] else 0
+        d["cited"] += 1 if row["cited"] else 0
+    for d in by_source_type.values():
+        d["index_rate"] = round(d["indexed"] / d["published"], 4) if d["published"] else None
+        d["citation_rate"] = round(d["cited"] / d["published"], 4) if d["published"] else None
     return {
         "published_count": total,
         "indexed_count": indexed,
@@ -223,8 +266,37 @@ def compute_coverage(all_runs: list, all_pubs: list, monitors: list) -> dict:
         "index_rate": round(indexed / total, 4) if total else None,
         "citation_rate": round(cited / total, 4) if total else None,
         "by_platform": sorted(by_platform.values(), key=lambda x: -x["published"]),
+        "by_source_type": sorted(by_source_type.values(), key=lambda x: -x["published"]),
         "urls": rows[:100],
         "note": "有效覆盖 = 已发布且有链接的我方 URL 中，被收录（收录监测记录）或被 AI 回答引用的数量；未收录/未引用同样计入分母",
+    }
+
+
+def compute_sov(runs: list, product) -> dict:
+    """竞争声量 SOV：目标品牌提及 /（目标品牌提及 + 竞品品牌出现次数），按回答聚合。"""
+    brand = str(getattr(product, "brand", "") or "").strip()
+    model = str(getattr(product, "model", "") or "").strip()
+    target = {x.lower() for x in (brand, model) if x}
+    target_mentions = 0
+    comp = {}
+    for r in runs or []:
+        brands = [str(x).strip() for x in (_j(r.brands_json, []) or []) if str(x).strip()]
+        if bool(getattr(r, "brand_mentioned", False)) or any(b.lower() in target for b in brands):
+            target_mentions += 1
+        seen = set()
+        for b in brands:
+            if b.lower() in target or b in seen:
+                continue
+            seen.add(b)
+            comp[b] = comp.get(b, 0) + 1
+    comp_total = sum(comp.values())
+    denom = target_mentions + comp_total
+    return {
+        "runs": len(runs or []), "target_brand": brand or model,
+        "target_mentions": target_mentions, "competitor_mentions": comp_total,
+        "sov": round(target_mentions / denom, 4) if denom else None,
+        "competitors_top": [{"name": k, "count": v} for k, v in
+                            sorted(comp.items(), key=lambda kv: (-kv[1], kv[0]))[:8]],
     }
 
 
@@ -250,7 +322,12 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
             "baseline": aggregate_runs([], []), "post": aggregate_runs([], []),
             "comparison": {"available": False, "reason": "请选择商品"},
             "measurement": compute_measurement([], [], [], [], set()),
-            "coverage": compute_coverage([], [], []),
+            "coverage": compute_coverage([], [], [], []),
+            "dimension_breakdown": {"by_dimension": {"baseline": {}, "post": {}, "comparison": {}},
+                                    "question_counts": {}, "labels": question_miner.DIMENSION_LABELS, "note": ""},
+            "sov": {"baseline": compute_sov([], None), "post": compute_sov([], None), "comparison": None},
+            "ai_traffic": {"totals": {"visits": 0, "leads": 0, "orders": 0, "revenue": 0.0,
+                                       "lead_rate": None, "order_rate": None}, "by_engine": [], "records": []},
             "trend": [], "available": {"engines": [], "questions": [], "channels": []},
         }
 
@@ -264,6 +341,20 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
                         .order_by(AiAnalysisRun.created_at.asc(), AiAnalysisRun.id.asc()).all())
     monitors_all = (db.query(IndexMonitorRecord)
                     .filter(IndexMonitorRecord.product_id == product.id).all())
+    sources_all = (db.query(GeoSource).filter(GeoSource.product_id == product.id).all())
+    product_qs = (db.query(UserQuestion).filter(UserQuestion.product_id == product.id)
+                  .order_by(UserQuestion.id.asc()).all())
+    q_dim = {q.id: question_miner.effective_dimension(q) for q in product_qs}
+    q_norm = [(q.id, q_dim[q.id], _norm_q(q.question)) for q in product_qs]
+
+    def run_dim(r) -> str:
+        if r.question_id and r.question_id in q_dim:
+            return q_dim[r.question_id]
+        rq = _norm_q(r.question_text)
+        for _qid, d, qn in q_norm:
+            if qn and (qn == rq or qn in rq or rq in qn):
+                return d
+        return "unknown"
 
     query = db.query(AiAnalysisRun).filter(AiAnalysisRun.product_id == product.id)
     if engine.strip():
@@ -336,6 +427,80 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
             "delta": {d["key"]: None for d in METRIC_DEFS},
         }
 
+    # 按五维意图词拆分（v0.8）
+    present_dims = {run_dim(r) for r, _ph in tagged}
+    dim_order = [d for d in question_miner.INTENT_DIMENSIONS if d in present_dims]
+    if "unknown" in present_dims:
+        dim_order.append("unknown")
+    by_dimension = {"baseline": {}, "post": {}, "comparison": {}}
+    for d in dim_order:
+        b_d = [r for r in base_all if run_dim(r) == d]
+        p_d = [r for r in post_all if run_dim(r) == d]
+        by_dimension["baseline"][d] = aggregate_runs(b_d, published_urls)
+        by_dimension["post"][d] = aggregate_runs(p_d, published_urls)
+        mb = [r for r in base_m if run_dim(r) == d]
+        mp = [r for r in post_m if run_dim(r) == d]
+        if mb and mp:
+            bdm, pdm = aggregate_runs(mb, published_urls), aggregate_runs(mp, published_urls)
+            by_dimension["comparison"][d] = {
+                "baseline": bdm, "post": pdm, "delta": _delta(bdm, pdm),
+                "sample_size": {"baseline": len(mb), "post": len(mp)},
+            }
+    q_counts = {}
+    for q in product_qs:
+        d = q_dim.get(q.id, "task")
+        q_counts[d] = q_counts.get(d, 0) + 1
+    dimension_breakdown = {
+        "by_dimension": by_dimension, "question_counts": q_counts,
+        "labels": question_miner.DIMENSION_LABELS,
+        "note": "按问题库五维意图词拆分；AI 记录按 question_id 或问题文本匹配归类，未匹配归 unknown",
+    }
+
+    # 竞争声量 SOV + 同问题集配对 SOV
+    sov = {"baseline": compute_sov(base_all, product), "post": compute_sov(post_all, product), "comparison": None}
+    if common and base_m and post_m:
+        sb, sp = compute_sov(base_m, product), compute_sov(post_m, product)
+        sov["comparison"] = {
+            "baseline": sb, "post": sp,
+            "delta": round(sp["sov"] - sb["sov"], 4)
+            if (sb.get("sov") is not None and sp.get("sov") is not None) else None,
+        }
+
+    # AI 流量/转化归因（手动或批量录入；日期过滤沿用筛选）
+    tq = db.query(AiTrafficRecord).filter(AiTrafficRecord.product_id == product.id)
+    if date_from.strip():
+        tq = tq.filter(AiTrafficRecord.traffic_date >= date_from.strip()[:10])
+    if date_to.strip():
+        tq = tq.filter(AiTrafficRecord.traffic_date <= date_to.strip()[:10])
+    traffic_rows = tq.order_by(AiTrafficRecord.traffic_date.asc(), AiTrafficRecord.id.asc()).all()
+    totals = {"visits": sum(int(r.visits or 0) for r in traffic_rows),
+              "leads": sum(int(r.leads or 0) for r in traffic_rows),
+              "orders": sum(int(r.orders or 0) for r in traffic_rows),
+              "revenue": round(sum(float(r.revenue or 0) for r in traffic_rows), 2)}
+    totals["lead_rate"] = round(totals["leads"] / totals["visits"], 4) if totals["visits"] else None
+    totals["order_rate"] = round(totals["orders"] / totals["leads"], 4) if totals["leads"] else None
+    by_engine = {}
+    for r in traffic_rows:
+        key = r.engine or "unknown"
+        d = by_engine.setdefault(key, {"engine": key, "visits": 0, "leads": 0, "orders": 0, "revenue": 0.0})
+        d["visits"] += int(r.visits or 0)
+        d["leads"] += int(r.leads or 0)
+        d["orders"] += int(r.orders or 0)
+        d["revenue"] += float(r.revenue or 0)
+    for d in by_engine.values():
+        d["revenue"] = round(d["revenue"], 2)
+        d["lead_rate"] = round(d["leads"] / d["visits"], 4) if d["visits"] else None
+        d["order_rate"] = round(d["orders"] / d["leads"], 4) if d["leads"] else None
+    ai_traffic = {
+        "totals": totals,
+        "by_engine": sorted(by_engine.values(), key=lambda x: (-x["visits"], x["engine"])),
+        "records": [{"id": r.id, "engine": r.engine or "", "referrer": r.referrer or "",
+                     "traffic_date": r.traffic_date or "", "visits": int(r.visits or 0),
+                     "leads": int(r.leads or 0), "orders": int(r.orders or 0),
+                     "revenue": round(float(r.revenue or 0), 2), "note": r.note or ""}
+                    for r in traffic_rows],
+    }
+
     trend = []
     for r, ph in tagged:
         m = _run_metrics(r, published_urls)
@@ -343,6 +508,8 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
             "run_id": r.id, "created_at": r.created_at.isoformat() if r.created_at else None,
             "phase": ph, "engine": r.engine, "question_id": r.question_id,
             "sample_index": _sample_index(r), "source": r.source or "",
+            "intent_dimension": run_dim(r),
+            "intent_dimension_label": question_miner.DIMENSION_LABELS.get(run_dim(r), run_dim(r)),
             "question": (r.question_text or "")[:80],
             "metrics": {k: m[k] for k in counts_keys()},
             "param_accuracy": m["param_accuracy"],
@@ -351,8 +518,10 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
 
     # 可用筛选项
     engines = sorted({r.engine for r in all_product_runs if r.engine})
-    qs = db.query(UserQuestion).filter(UserQuestion.product_id == product.id).order_by(UserQuestion.id.asc()).all()
-    questions = [{"id": q.id, "intent": q.intent, "question": q.question, "is_key": bool(q.is_key)} for q in qs]
+    questions = [{"id": q.id, "intent": q.intent, "question": q.question, "is_key": bool(q.is_key),
+                  "intent_dimension": q_dim.get(q.id, "task"),
+                  "intent_dimension_label": question_miner.DIMENSION_LABELS.get(q_dim.get(q.id, "task"), "")}
+                 for q in product_qs]
     pub_channels = sorted({p.platform for p in all_pubs if p.platform})
     mon_channels = sorted({(r.channel or "") for r in
                            db.query(IndexMonitorRecord).filter(IndexMonitorRecord.product_id == product.id).all()
@@ -375,7 +544,10 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
         "post": post_stats,
         "comparison": comparison,
         "measurement": measurement,
-        "coverage": compute_coverage(all_product_runs, all_pubs, monitors_all),
+        "coverage": compute_coverage(all_product_runs, all_pubs, monitors_all, sources_all),
+        "dimension_breakdown": dimension_breakdown,
+        "sov": sov,
+        "ai_traffic": ai_traffic,
         "trend": trend,
         "available": {
             "engines": engines, "questions": questions,

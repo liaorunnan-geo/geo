@@ -180,3 +180,11 @@
 - **自动采样 worker**：新增 `app/agent/ai_sampler.py`（参考 paocong；agent-browser 封装；豆包优先，支持 DeepSeek/Kimi/元宝/文小言）；本地运行 → `POST /api/ai-analysis/runs`（source=sampler、sample_index、test_batch、phase）；遇登录/验证码 `LoginRequired` 等人工；不绕过风控。
 - **信源库**：新增 `geo_sources`（owned/third_party/ugc）+ `/api/products/{pid}/sources*` 接口 + `#/sources` 页面；从 AI citations 发现候选、官方页修复包（robots/llms.txt/JSON-LD/页面文案，仅已核验事实）。
 - 当前局限更新：采样已可本机自动跑（需先 `--headed` 登录并验证各引擎选择器）；五维字段已入问题库但内容模板/渠道推荐/效果按五维拆分未做；`geo_sources` 未接入 `geo_strategy`/`coverage.by_source_type`；SOV/置信区间/AI 流量归因仍未做。
+
+## 13. v0.9.0 更新（2027-01-02）
+
+- 内容生产链：平台策略子Agent 先窥视问题集取主意图维度 → `recommend_platforms(..., dimension)` 按五维渠道建议推荐；问题策划写 `ctx.intent_dimension`；写作子Agent 传 dimension 给 `llm_write/rule_write`；Prompt v2.3 增加「本次意图词维度」（形态/渠道/要素/五维写作规则）；规则兜底按维度生成标题与段落；文章 meta/`article_dict` 带 intent_dimension/content_form/channel_suggestion；
+- 效果链：`overview` 新增 `dimension_breakdown`（按五维）、`sov`（竞争声量）、`ci95`（Wilson 95%）、`ai_traffic`（`ai_traffic_records`）；`coverage.by_source_type`；trend/问题筛选项带维度；
+- 策略链：`build_content_strategy` 返回 `source_structure`（信源结构/缺口）、`channel_strategy.dimension`；`format_strategy_brief` 注入信源结构摘要；
+- 流量归因：`ai_traffic_records` + `/api/ai-traffic` CRUD + 效果页录入表单；仍需人工/日志导入（GA4、服务器日志未自动接入）；
+- 仍待：真实登录态采样验收；AI 流量自动导入；五维内容模板在 LLM 实跑中的效果验证；SOV 口径（按回答品牌出现次数）可在后续统计升级中细化。

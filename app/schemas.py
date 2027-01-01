@@ -233,3 +233,16 @@ class SourceUpdate(BaseModel):
 
 class OfficialFixpackRequest(BaseModel):
     url: str = ""
+
+
+class AiTrafficCreate(BaseModel):
+    """AI 流量/转化归因（v0.8）：来自 AI 引擎的访问/线索/订单记录。"""
+    product_id: int
+    engine: str = "豆包"
+    referrer: str = ""
+    traffic_date: str = ""          # YYYY-MM-DD；留空=今天
+    visits: int = 0
+    leads: int = 0
+    orders: int = 0
+    revenue: float = 0.0
+    note: str = ""

@@ -224,3 +224,13 @@ Prompt 红线之外，代码级后处理独立校验，结果写入文章 `meta`
 - 审核通过前：相似度 `>= 0.75` 阻断并提示冲突文章与相似度（只与已通过稿比对，避免两篇待审稿互相阻塞；批内先通过的一篇成为基准）。
 - 改标题（PATCH）自动版本 +1、重检、重新待审后可再审；不直接修改已通过稿。
 - 回归：`tests/test_batch_review_publish.py::test_batch_review_approve_blocks_duplicate_title_then_edit_passes`。
+
+## 14. v0.9：五维内容模板与平台策略接入（2027-01-02）
+
+- `WRITE_PROMPT_VERSION` → `v2.3-20270102`；Prompt 新增「本次意图词维度」：维度标签、内容形态、渠道建议、意图要素（location/condition/budget/function/emotion/goal）、五维写作要求；`_questions_block` 标注 `[产品意图/五维]`。
+- 五维写作要求：task 保姆级步骤教程；scene 场景化叙事/故事；comparison 对比表+决策建议（竞品参数不得编造）；emotion 共情+可执行应急步骤（不制造恐慌）；result 真实案例/榜单/新品（不虚构销量/排名/获奖）；
+- 规则兜底 `rule_write` 同步支持五维：标题 = `问题？｜品牌型号 维度·平台短语`（跨平台标题差异化）；正文追加对应维度段落（操作步骤 / 场景说明 / 对比决策清单 / 情绪安抚+应急步骤 / 结果与判断），仍只复述已核验参数；
+- 平台策略：`recommend_platforms(..., dimension=...)` 按 `question_miner.DIMENSION_PLATFORM_KEYS` 提高维度首选平台基础分（task→zhihu，scene→wechat，comparison→smzdm，emotion→wechat，result→toutiao；停用渠道仍置底）；不传 dimension 时保持 v0.7 冷启动规则不变；
+- 子 Agent：平台策略子Agent 先按同一选择规则窥视问题集取主维度；问题策划子Agent 写入 `ctx.intent_dimension`；写作子Agent 传 dimension；文章 meta 与 `article_dict` 新增 `intent_dimension/intent_dimension_label/content_form/channel_suggestion`，`target_questions` 带 dimension；
+- `/api/content/recommend` 新增 `dimension` 参数，并可按商品重点问题自动推断维度；
+- 测试：`tests/test_v09_geo_metrics.py::test_recommend_platforms_follows_intent_dimension`、`test_five_dimension_prompt_and_rule_article`、`test_generate_auto_platform_by_dimension_and_meta`；`test_prompt_v2.py` 更新版本断言；全量 **88 passed**。

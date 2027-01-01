@@ -30,6 +30,7 @@ def test_prompt_v2_geo_rules_and_red_lines_present_for_all_platforms():
     prod, qs = _prod(), _qs()
     must = [
         "GEO 写作效果规范", "答案前置", "可独立摘走", "带单位的数字",
+        "本次意图词维度", "五维写作要求",
         "编号步骤", "FAQ", "短段落", "自包含句", "少用「它 / 这款 / 该机」",
         "适合谁 / 不适合谁", "官方参数未标注", "反关键词堆砌", "反模板腔", "禁止自创标准与最高级", "品牌 + 型号",
         "长文平台：知乎 / 什么值得买 / 微信公众号",
@@ -71,7 +72,7 @@ def test_article_meta_records_prompt_version_and_llm_prompt_is_v2(client, monkey
     """内容生成走 LLM 时：实际 Prompt 为 v2，文章 meta 记录 prompt_version。"""
     from app.agent import llm as llm_mod
 
-    assert content_writer.WRITE_PROMPT_VERSION == "v2.2-20261227"
+    assert content_writer.WRITE_PROMPT_VERSION == "v2.3-20270102"
     p = make_verified_product(client, name="美的AB12提示词测试")
     pid = p["id"]
     client.post(f"/api/products/{pid}/questions", json={
@@ -103,7 +104,7 @@ def test_article_meta_records_prompt_version_and_llm_prompt_is_v2(client, monkey
     assert len(arts) == 1
     a = arts[0]
     assert a["status"] == "pending_review"
-    assert a["meta"]["prompt_version"] == "v2.2-20261227"
+    assert a["meta"]["prompt_version"] == "v2.3-20270102"
     prompt = captured["prompt"]
     assert "GEO 写作效果规范" in prompt and "答案前置" in prompt and "可独立摘走" in prompt
     assert "已核验商品知识库" in prompt and "严禁编造" in prompt

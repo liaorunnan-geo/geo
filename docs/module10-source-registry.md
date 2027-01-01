@@ -72,3 +72,10 @@
 ## 8. 测试
 
 `tests/test_sources.py`（4 项）：信源 CRUD/过滤/summary/非法值；从 AI citations 发现候选并去重（知乎→ugc/qa、新浪财经→third_party/media、cited_count=2）；官方页修复包只用已核验事实（未核验 4321 m³/min 不出现）、JSON-LD 类型/价格、占位域名；域名分类规则。全量 `pytest tests -q` → **82 passed**。
+
+## 9. v0.9 接入策略与覆盖（2027-01-02）
+
+- `geo_strategy.source_structure(db, product_id)`：信源总数、by_type（owned/third_party/ugc）、by_status、sources（最近 20 条）、gaps（缺自有官方页/缺第三方信源及动作）；`build_content_strategy` 返回 `source_structure`，并按重点问题推断意图维度传给 `recommend_platforms`（`channel_strategy.dimension/_label/_channels`）；
+- `content_writer.format_strategy_brief` 注入「信源结构」摘要（仅作渠道/信源参考）；内容页 GEO 策略卡显示信源结构计数与缺口、渠道首选及意图维度；
+- `effect_monitor.compute_coverage(..., sources)` 新增 `by_source_type`（按 source.publication_id / URL 匹配；未登记默认 ugc）；效果页有效覆盖卡片新增来源类型表；
+- 测试：`tests/test_v09_geo_metrics.py::test_content_strategy_includes_source_structure_and_dimension`、`test_sov_wilson_and_coverage_by_source_type_units`；全量 **88 passed**。

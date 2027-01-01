@@ -39,6 +39,21 @@ DIMENSION_CHANNELS = {
     "emotion": "公众号、小红书、豆瓣小组、微博、百度贴吧",
     "result": "新闻媒体、雪球、领英、知识星球",
 }
+# 视频渠道映射到系统现有平台 key（用于平台策略按五维推荐；视频里的其他渠道通过 channel_suggestion 文本提示）
+DIMENSION_PLATFORM_KEYS = {
+    "task": ["zhihu", "xiaohongshu", "wechat"],
+    "scene": ["xiaohongshu", "wechat", "douyin"],
+    "comparison": ["smzdm", "bilibili", "zhihu"],
+    "emotion": ["wechat", "xiaohongshu", "douyin"],
+    "result": ["toutiao", "wechat", "zhihu"],
+}
+DIMENSION_WRITE_RULES = {
+    "task": "写成保姆级分步教程：准备/前置条件 → 编号步骤 1/2/3（每步可执行、有检查点）→ 常见错误/避坑 → FAQ；步骤只能基于已核验参数与通用安全操作，不得编造参数、耗材、价格或内部维修数据。",
+    "scene": "写成场景化叙事/指南：先写清地点/环境/条件/人群（如宿舍、卧室、夏天、宝宝），再给一句结论；把产品放入场景中用已核验参数说明表现；写适用/不适用边界；场景词与品牌型号自然共现，不堆砌。",
+    "comparison": "写成对比/决策文：先给结论（谁适合谁），用 Markdown 对比表按维度对比（本品只使用已核验参数；竞品参数不得编造，只能做类型/品类级客观讨论）；按预算/人群给决策建议；写清缺失信息需向客服确认。",
+    "emotion": "写成情绪安抚+应急预案：标题/开头可共情（不制造恐慌、不恐吓、不绝对化承诺）；正文必须给可执行的排查/应急步骤（1/2/3）；说明何时联系售后/专业人员；只基于已核验事实，不编造故障率/价格/维修数据。",
+    "result": "写成结果与定义型内容：成功案例/榜单/新品/结果解读；必须使用真实可核验的数据与标准，不得编造销量、排名、获奖、案例；知识库没有这些证据时，改写为基于已核验参数的「适合谁/结果判断标准/选购结论」，不虚构榜单。",
+}
 FUNNEL_STAGES = ["awareness", "decision", "validation"]
 DIMENSION_DEFAULT_FUNNEL = {
     "task": "awareness", "scene": "awareness", "comparison": "decision",
@@ -127,6 +142,17 @@ def effective_dimension(q) -> str:
     if d in INTENT_DIMENSIONS:
         return d
     return classify_dimension(getattr(q, "question", ""), getattr(q, "intent", ""))
+
+
+def dominant_dimension(questions) -> str:
+    """从目标问题列表取主意图维度（出现最多；并列按 INTENT_DIMENSIONS 顺序）。"""
+    counts = {}
+    for q in questions or []:
+        d = effective_dimension(q)
+        counts[d] = counts.get(d, 0) + 1
+    if not counts:
+        return ""
+    return max(counts, key=lambda d: (counts[d], -INTENT_DIMENSIONS.index(d) if d in INTENT_DIMENSIONS else 99))
 
 
 PROMPT = """你是 GEO（生成式引擎优化）领域的用户问题挖掘专家。请站在真实消费者角度，挖掘他们购买电风扇时会直接问 AI 助手（豆包、DeepSeek、腾讯元宝、Kimi、ChatGPT 等）的问题，用于建立商品问题库。

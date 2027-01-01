@@ -176,6 +176,24 @@ class GeoSource(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class AiTrafficRecord(Base):
+    """AI 流量/转化归因记录（v0.8）：来自 AI 引擎的访问、线索、订单（人工/批量录入，后续可接日志导入）。"""
+    __tablename__ = "ai_traffic_records"
+
+    id = Column(Integer, primary_key=True)
+    product_id = Column(Integer, ForeignKey("products.id", ondelete="CASCADE"), index=True, nullable=False)
+    engine = Column(String(32), default="豆包", index=True)          # 豆包/DeepSeek/Kimi/腾讯元宝/文小言/ChatGPT/Perplexity/Google/Bing/其他
+    referrer = Column(String(256), default="")                     # 可选：来源域名/UTM/渠道
+    traffic_date = Column(String(10), default="", index=True)       # YYYY-MM-DD
+    visits = Column(Integer, default=0)
+    leads = Column(Integer, default=0)
+    orders = Column(Integer, default=0)
+    revenue = Column(Float, default=0.0)
+    note = Column(Text, default="")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class AiAnalysisRun(Base):
     """AI 推荐分析（模块三）：某问题在某 AI 引擎（开联网搜索）的回答 + LLM 结构化解析。"""
     __tablename__ = "ai_analysis_runs"
