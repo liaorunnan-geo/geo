@@ -543,6 +543,36 @@ def _norm_text(s: str) -> str:
     return re.sub(r"[\s，。？！、,.?!：:；;（）()「」“”\"'\-—…·]", "", s or "")
 
 
+def title_similarity(a: str, b: str) -> float:
+    """两篇文章标题的字符二元组 Jaccard 相似度（0~1）：用于拦截跨人群/跨平台的同质标题。"""
+    na, nb = _norm_text(a or ""), _norm_text(b or "")
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    ga = {na[i:i + 2] for i in range(max(0, len(na) - 1))} or {na}
+    gb = {nb[i:i + 2] for i in range(max(0, len(nb) - 1))} or {nb}
+    return round(len(ga & gb) / max(1, len(ga | gb)), 4)
+
+
+def _has_verified_material(product, keywords) -> bool:
+    """知识库是否存在已核验的证明材料（如「实测数据」「真实用户评价」），用于判定亲历/证言式表述是否可保留。"""
+    for x in getattr(product, "params", []) or []:
+        if not bool(getattr(x, "verified", False)):
+            continue
+        if str(getattr(x, "verify_status", "") or "") == "conflict":
+            continue
+        if str(getattr(x, "category", "") or "") != "证明材料":
+            continue
+        key = str(getattr(x, "key", "") or "")
+        val = str(getattr(x, "value", "") or "").strip()
+        if not val or _fact_negative_value(val):
+            continue
+        if any(k in key or k in val for k in keywords):
+            return True
+    return False
+
+
 def _contains_ci(text: str, word: str) -> bool:
     if word.isascii():
         return word.lower() in (text or "").lower()
@@ -833,10 +863,25 @@ def validate_article(product, article: dict, questions) -> dict:
             err(msg)
             unverified_claims.append({"match": claim, "type": "feature", "reason": msg})
 
-    # 3) 亲历 / 证言 / 内部术语 / 链接（非事实类提醒）
+    # 3) 亲历 / 证言 / 内部术语 / 链接
+    #    E-E-A-T 红线（v0.7.3）：「实测 / 亲测 / 自用」等亲历式表述与证言式表述，
+    #    无已核验证明材料时由「提醒」升级为「阻断」——不再放过「实测参数」这类假体验稿。
+    test_evidence = _has_verified_material(product, ("实测",))
+    review_evidence = _has_verified_material(product, ("真实用户评价", "用户评价", "好评"))
     for claim in EXPERIENCE_CLAIMS:
         if _contains_ci(text, claim) and _claim_asserted(text, claim):
-            warn(f"文中出现「{claim}」等亲历式表述，但文章基于已核验参数而非真实体验，请改为客观或建议式表述")
+            if claim == "实测" and test_evidence:
+                warn(f"文中出现「{claim}」等亲历式表述；知识库虽有实测数据证据，仍建议注明来源并改为客观表述")
+            elif claim == "实测":
+                msg = ("文中出现「实测」等亲历式表述，但知识库没有已核验的实测数据证据"
+                       "（证明材料·实测数据）；请改为客观参数或建议式表述")
+                err(msg)
+                unverified_claims.append({"match": claim, "type": "experience", "reason": msg})
+            else:
+                msg = (f"文中出现「{claim}」等亲历式表述，但文章基于已核验参数而非真实体验；"
+                       f"请改为客观或建议式表述")
+                err(msg)
+                unverified_claims.append({"match": claim, "type": "experience", "reason": msg})
             break
     for m_test in TESTIMONIAL_RE.finditer(text):
         tail = text[m_test.start(): m_test.start() + 40]
@@ -845,7 +890,13 @@ def validate_article(product, article: dict, questions) -> dict:
             continue
         if any(k in pre for k in ("不会", "不易", "不容易", "不怕", "别担心", "不至于", "免得")):
             continue
-        warn(f"文中出现他人评价/证言式表述「{m_test.group(0)}」，属虚构体验，请改为客观描述或删除")
+        if not review_evidence:
+            msg = (f"文中出现他人评价/证言式表述「{m_test.group(0)}」，但知识库没有已核验的真实用户评价证据；"
+                   f"请删除或改为客观描述")
+            err(msg)
+            unverified_claims.append({"match": m_test.group(0), "type": "testimonial", "reason": msg})
+        else:
+            warn(f"文中出现他人评价/证言式表述「{m_test.group(0)}」，请核对已核验的真实用户评价证据并注明来源")
         break
     for term in INTERNAL_TERMS:
         if term in text:

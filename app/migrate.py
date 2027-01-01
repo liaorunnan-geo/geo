@@ -48,6 +48,7 @@ COLUMN_MIGRATIONS = {
         ("content_cited", "BOOLEAN DEFAULT FALSE"),
         ("param_accuracy", "FLOAT"),
         ("metrics_json", "TEXT DEFAULT '{}'"),
+        ("sample_index", "INTEGER DEFAULT 1"),
     ],
 }
 
@@ -145,6 +146,7 @@ def run_migrations(engine=None, verbose: bool = False) -> dict:
                 "UPDATE ai_analysis_runs SET phase = 'baseline' WHERE phase IS NULL OR phase = ''",
                 "UPDATE ai_analysis_runs SET test_batch = '' WHERE test_batch IS NULL",
                 "UPDATE ai_analysis_runs SET metrics_json = '{}' WHERE metrics_json IS NULL OR metrics_json = ''",
+                "UPDATE ai_analysis_runs SET sample_index = 1 WHERE sample_index IS NULL OR sample_index < 1",
             ]:
                 r = conn.execute(text(sql))
                 report["backfilled"].append({"sql": sql[:60], "rows": r.rowcount})

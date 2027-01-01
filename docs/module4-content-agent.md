@@ -198,3 +198,29 @@ Prompt 红线之外，代码级后处理独立校验，结果写入文章 `meta`
 **新增接口** `POST /api/content/articles/{id}/recheck`：只重跑「结构化事实核验 + 合规审核」并刷新结果，不改版本号/审核状态（规则更新后刷新历史文章核验记录用）。
 
 **回归**：`tests/test_fact_check.py` 新增 4 项（缺失语境/品类对比、假设阈值、尺寸分量/最大风量条件/事实清单子串、家庭代购语境）；`tests/test_batch_generation.py` 新增 recheck 测试。全量 `pytest tests -q` → **61 passed**。
+
+## 13. GEO 符合性修复 · 批量审核 / E-E-A-T 红线 / 标题差异化（v0.7.3，2027-01-02）
+
+### 13.1 批量审核
+
+- **接口**：`POST /api/content/articles/review-batch`
+- 请求：`{article_ids:[int], action:"approve|reject|resubmit", reviewer, note}`；单次上限 50 篇；驳回必须填写意见。
+- 行为：逐篇执行与单篇审核完全相同的逻辑（重跑结构化事实核验 + 合规审核 + 标题差异化闸门 + 版本绑定 + 审核流水），**按篇提交事务**；单篇失败不影响其它篇，返回 `{action,total,succeeded,failed,results:[{article_id,ok,status,version,error}]}`。
+- 前端内容页文章卡新增勾选框 + 「全选待审核 / 批量通过 / 批量驳回」工具条；失败明细通过弹窗列出。
+
+### 13.2 E-E-A-T 红线：无证据不得写「实测 / 亲历 / 证言」
+
+- `validate_article` 中亲历式表述（`亲测/实测/我试过/我用了/自用…`）与证言式表述（`室友说/朋友说…`）**由提醒升级为阻断错误**，除非知识库存在已核验的「证明材料」：
+  - `实测` 需要已核验的「证明材料 · 实测数据」才降为提醒；
+  - 他人评价/证言需要已核验的「证明材料 · 真实用户评价/用户评价/好评」才降为提醒；
+  - 第一人称亲历（亲测/我试过/我用了…）一律阻断；
+  - 否定语境（如「官方参数未标注实测噪声」）仍不算宣称。
+- 影响：历史带「实测参数」标题的稿件在审核通过/发布前会被阻断，需改标题或补真实测试证据后重新审核。
+- 回归：`tests/test_fact_check.py` 更新为「无证据阻断 / 有实测数据证据仅提醒」，证言用例断言 `passed=False`。
+
+### 13.3 标题差异化闸门（防跨人群/跨平台同质稿）
+
+- `content_writer.title_similarity(a,b)`：标题去标点后字符二元组 Jaccard；`_duplicate_title_conflicts` 在同一商品下与**已通过（approved）**文章比对。
+- 审核通过前：相似度 `>= 0.75` 阻断并提示冲突文章与相似度（只与已通过稿比对，避免两篇待审稿互相阻塞；批内先通过的一篇成为基准）。
+- 改标题（PATCH）自动版本 +1、重检、重新待审后可再审；不直接修改已通过稿。
+- 回归：`tests/test_batch_review_publish.py::test_batch_review_approve_blocks_duplicate_title_then_edit_passes`。

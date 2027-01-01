@@ -169,3 +169,28 @@
 - 点「发布」toast：**「正文至少添加一张图片」** → 右侧「添加图片」→ 原生点击上传 / 复用已上传图片「插入正文」→ 底部「图片: 1 张」；补填充图片说明；添加话题「电风扇选购指南」「如何挑选合适电风扇」。
 - 再次「发布」→ **「提交成功 · 可在个人中心查看内容审核状态」** → 个人中心 `smzdm.com/user/?tab=article` 显示**已发布**，链接 **https://post.smzdm.com/p/az8zg3e0/**。
 - 本地（sqlite + TestClient/http）验证：cover 接口 200 PNG（1200×900 / 600×450；非法平台 400）、4 步子 Agent 编排、plan 第 7 步 `upload_cover`、claim → draft_saved → claim → published → 再 claim 400、技能库 36（生成 23 + 发布 13）/ 发布子Agent 5。
+
+## 12. 批量发布与发布队列（v0.7.3，2027-01-02）
+
+### 12.1 批量生成发布任务
+
+- **接口**：`POST /api/publish/tasks/batch`；请求 `{article_ids:[int], platform:"", account:""}`；单次上限 50 篇。`platform` 留空 = 每篇按文章原平台；指定 platform = 全部投该平台（先校验平台可用，停用渠道直接 400）。
+- 行为：逐篇复用单篇发布任务的完整校验（approved、审核版本一致、当前知识库事实核验通过、绑定文章版本/哈希与商品快照、幂等键防重），按篇提交；返回 `{total,created,failed,tasks:[{article_id,ok,task|error}]}`。
+- 幂等：同一批重复调用返回同一批任务，不会重复建任务；已停用平台/未审核文章在结果中逐篇报错。
+- 前端发布中心：已通过文章新增勾选框 + 「全选可发布文章 / 批量生成发布任务」；已停用平台（小红书）置灰不可选。
+
+### 12.2 发布队列（FIFO · 同平台串行）
+
+- `GET /api/publish/queue?limit=30`：返回 `{total_queued, queued:[...], processing:[...], cooldown_seconds, rule}`，`queued` 按 `created_at ASC, id ASC` 排序（FIFO）。
+- `POST /api/publish/queue/next`：请求 `{worker, platform?}` → 原子领取下一个可执行任务，返回 `{task, queue_remaining}`；无可领任务时 `task=null`。
+  - 只领取 `queued`；`draft_saved` 草稿不进队列，仍需按任务 id `POST /api/publish/tasks/{id}/claim` 续发；
+  - 同一平台同时只允许 1 个 `processing` 任务，队列会自动跳过该平台的其它任务、先领取其它平台；
+  - 平台冷却：环境变量 `PUBLISH_PLATFORM_COOLDOWN_SECONDS`（默认 0）；设置后同平台两次发布（上次 `published` 的 `finished_at` 起算）未满冷却时间会被跳过；
+  - 领取前校验文章版本/快照绑定，失效任务自动作废并继续尝试下一个；条件 UPDATE 原子领取防并发（进程内加锁保证同平台串行判断）；
+  - `claim` / `queue/next` 共用同一领取函数，单任务与队列行为一致。
+- 前端发布中心新增「发布队列」卡片：展示排队中/发布中顺序与剩余数量、「领取下一个任务」按钮、「复制队列执行指令」（让浏览器发布子Agent 循环 `queue/next → 执行 → result`，直到 `task=null`）；`processing` 状态任务也可复制执行指令。
+- 仍保留人工确认闸门：浏览器子Agent 对外发布前必须取得人工确认，未确认只能保存草稿并回填 `draft_saved`。
+
+### 12.3 回归
+
+- `tests/test_batch_review_publish.py`：批量审核通过/驳回/不存在文章、同质标题阻断与改标题再审、批量建任务与幂等、FIFO 队列与同平台串行、并发 `queue/next` 只领取一个、未审核/停用平台拒绝；全量 `pytest tests -q` → **70 passed**。

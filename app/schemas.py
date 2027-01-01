@@ -93,6 +93,9 @@ class AiRunCreate(BaseModel):
     question_id: Optional[int] = None
     phase: str = ""              # baseline 基线 / post 发布后复测 / 留空自动判断
     test_batch: str = ""
+    source: str = "browser"      # 采样来源：browser 浏览器人工复制 / api 接口调用
+    search_enabled: bool = True  # 是否开启联网搜索
+    sample_index: int = 1        # 同问题同引擎同阶段的第几次重复采样（1~99）
 
 
 class ContentGenerateRequest(BaseModel):
@@ -129,14 +132,35 @@ class ContentReviewRequest(BaseModel):
     note: str = ""
 
 
+class ContentReviewBatchRequest(BaseModel):
+    """批量审核（v0.7.3）：对多篇待审核文章同一动作逐篇执行，逐条返回成功/失败，不跳过事实核验与版本绑定。"""
+    article_ids: list[int]
+    action: str = "approve"     # approve 通过 / reject 驳回 / resubmit 重新提交
+    reviewer: str = ""
+    note: str = ""
+
+
 class PublishCreate(BaseModel):
     platform: str = ""          # 留空默认文章原平台
     account: str = ""
     idempotency_key: str = ""   # 可选：幂等键，重复请求返回同一任务
 
 
+class PublishBatchCreate(BaseModel):
+    """批量生成发布任务（v0.7.3）：每篇文章按其原平台（或统一 platform）各建一个发布任务。"""
+    article_ids: list[int]
+    platform: str = ""          # 留空=每篇按文章原平台
+    account: str = ""
+
+
 class PublishClaim(BaseModel):
     worker: str = ""
+
+
+class PublishQueueNext(BaseModel):
+    """发布队列：领取下一个可执行任务（原子领取，同平台串行）。"""
+    worker: str = ""
+    platform: str = ""          # 可选：只领取指定平台
 
 
 class PublishResult(BaseModel):
@@ -165,3 +189,8 @@ class GapTaskUpdate(BaseModel):
     priority: Optional[int] = None
     detail: Optional[str] = None
     source_hint: Optional[str] = None
+
+
+class SiteAuditRequest(BaseModel):
+    """站点 GEO 就绪度审计（v0.7.3）：只读抓取给定 URL 的 robots / llms.txt / JSON-LD / 可提取性。"""
+    url: str

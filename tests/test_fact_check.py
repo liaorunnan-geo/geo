@@ -157,10 +157,17 @@ def test_electricity_fee_and_budget_are_notes_not_facts():
     assert not res["errors"]
 
 
-def test_experience_claim_is_warning_not_fact_error():
+def test_fake_experience_claim_blocks_without_verified_test_evidence():
+    """v0.7.3（E-E-A-T 红线）：无已核验实测数据时，「实测 / 亲测 / 自用」等亲历式表述阻断审核；有证据才降为提醒。"""
     res = _check({"title": "美的AB12", "body": "额定功率15W，我实测一晚很安静。"})
-    assert res["passed"] is True
-    assert any("实测" in w or "亲历" in w for w in res["other_warnings"])
+    assert res["passed"] is False
+    assert any("实测" in e or "亲历" in e for e in res["errors"])
+    # 知识库有已核验的「证明材料 · 实测数据」时，仅提醒不阻断
+    params = _params() + [{"key": "实测数据", "value": "第三方检测报告：一档噪声 26.6 dB",
+                           "category": "证明材料", "verified": True}]
+    ok = _check({"title": "美的AB12", "body": "额定功率15W。一档噪声26.6 dB（实测数据）。"}, params=params)
+    assert ok["passed"] is True, ok["errors"]
+    assert any("实测" in w or "亲历" in w for w in ok["other_warnings"])
 
 
 def _structured_params():
@@ -238,7 +245,8 @@ def test_friend_laishuo_not_flagged_as_testimonial():
     assert res["passed"] is True
     assert not any(("室友" in w or "他人评价" in w or "证言" in w) for w in res["warnings"])
     res2 = _check({"title": "美的AB12", "body": "额定功率15W。室友说这风扇很安静。"})
-    assert any(("室友" in w or "证言" in w) for w in res2["warnings"])
+    assert res2["passed"] is False
+    assert any(("室友" in w or "证言" in w) for w in res2["errors"] + res2["warnings"])
 
 
 # ---------- v0.7.2 批量生成实测暴露的核验误报回归 ----------

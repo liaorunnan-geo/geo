@@ -61,6 +61,7 @@ def test_migration_adds_columns_backfills_and_preserves_data():
         assert any("content_articles.version" in x for x in rep["added_columns"])
         assert any("content_publications.idempotency_key" in x for x in rep["added_columns"])
         assert any("ai_analysis_runs.metrics_json" in x for x in rep["added_columns"])
+        assert any("ai_analysis_runs.sample_index" in x for x in rep["added_columns"])
         assert rep["tables_created"] and "product_param_versions" in rep["tables_created"]
         assert "data_gap_tasks" in rep["tables_created"]
         assert "index_monitor_records" in rep["tables_created"]
@@ -77,7 +78,7 @@ def test_migration_adds_columns_backfills_and_preserves_data():
         ar = {c["name"] for c in insp.get_columns("ai_analysis_runs")}
         assert {"question_id", "phase", "test_batch", "brand_mentioned", "model_mentioned",
                 "positive_recommendation", "negative_mentioned", "first_recommendation",
-                "official_cited", "content_cited", "param_accuracy", "metrics_json"} <= ar
+                "official_cited", "content_cited", "param_accuracy", "metrics_json", "sample_index"} <= ar
         assert any(idx["name"] == "uq_content_publications_idempotency_key"
                    for idx in insp.get_indexes("content_publications"))
 
@@ -101,6 +102,7 @@ def test_migration_adds_columns_backfills_and_preserves_data():
             # AI 分析回填
             r = c.execute(text("SELECT * FROM ai_analysis_runs WHERE id=40")).mappings().first()
             assert r["phase"] == "baseline" and r["metrics_json"] == "{}"
+            assert r["sample_index"] == 1
             assert r["answer_text"] == "回答"
 
         # 再次迁移幂等：不重复加列、不破坏数据

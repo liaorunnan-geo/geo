@@ -135,6 +135,99 @@ def _qkey(r: AiAnalysisRun) -> str:
     return "t:" + _norm_q(r.question_text)
 
 
+def _sample_index(r) -> int:
+    try:
+        return int(getattr(r, "sample_index", 1) or 1)
+    except Exception:
+        return 1
+
+
+def _engine_counts(runs: list) -> dict:
+    out = {}
+    for r in runs:
+        e = r.engine or "unknown"
+        out[e] = out.get(e, 0) + 1
+    return out
+
+
+def compute_measurement(base_all: list, post_all: list, base_m: list, post_m: list, common: set,
+                        min_repeats: int = 3) -> dict:
+    """采样充分性检查（v0.7.3）：GEO 回答非确定性，每引擎每问题每阶段建议 N>=3 次重复采样。"""
+    cmp_base = _engine_counts(base_m)
+    cmp_post = _engine_counts(post_m)
+    engines = sorted(set(cmp_base) | set(cmp_post))
+    ok = bool(common) and bool(engines) and all(
+        cmp_base.get(e, 0) >= min_repeats and cmp_post.get(e, 0) >= min_repeats for e in engines)
+    if not common:
+        warning = "尚无同一问题集的基线/发布后配对样本：请用相同问题先做基线，再在发布后复测"
+    elif not ok:
+        warning = (f"重复采样不足（建议每引擎每问题每阶段 ≥{min_repeats} 次）：当前配对样本基线 "
+                   f"{cmp_base or '无'} / 复测 {cmp_post or '无'}；单次回答波动大，不能据此判定 GEO 效果")
+    else:
+        warning = ""
+    return {
+        "min_repeats": min_repeats,
+        "baseline_by_engine": _engine_counts(base_all),
+        "post_by_engine": _engine_counts(post_all),
+        "comparison": {
+            "baseline_by_engine": cmp_base, "post_by_engine": cmp_post,
+            "engines": engines, "repeats_ok": ok, "warning": warning,
+        },
+    }
+
+
+def compute_coverage(all_runs: list, all_pubs: list, monitors: list) -> dict:
+    """有效覆盖（v0.7.3）：已发布 URL → 是否被收录 → 是否被 AI 回答引用，替代只看「发布篇数」。"""
+    pubs = [p for p in all_pubs if (p.status or "") == "published" and (p.url or "").strip()]
+    url_items = {}
+    for p in pubs:
+        u = p.url.strip()
+        if u in url_items:
+            continue
+        dt = p.finished_at or p.updated_at or p.created_at
+        url_items[u] = {
+            "url": u, "platform": p.platform or "",
+            "platform_label": p.platform_label or PLATFORM_MAP.get(p.platform or "", {}).get("name", p.platform or ""),
+            "publication_id": p.id, "published_at": dt.isoformat() if dt else None,
+        }
+    monitors_sorted = sorted(monitors, key=lambda x: (
+        (x.checked_at or x.created_at) or datetime.min, x.id or 0))
+    cited_hits = {u: 0 for u in url_items}
+    for r in all_runs:
+        cits = _j(r.citations_json, []) or []
+        for u in set(geo_strategy.run_cited_urls(cits, list(url_items.keys()))):
+            cited_hits[u] = cited_hits.get(u, 0) + 1
+    rows = []
+    for u, item in url_items.items():
+        st = "unmonitored"
+        for m in monitors_sorted:
+            if (m.url or "").strip() and geo_strategy._url_match(m.url.strip(), u):
+                st = m.index_status or "unknown"
+        rows.append({**item, "index_status": st, "indexed": st == "indexed",
+                     "cited": cited_hits.get(u, 0) > 0, "cited_runs": cited_hits.get(u, 0)})
+    by_platform = {}
+    for row in rows:
+        key = row["platform"] or "unknown"
+        d = by_platform.setdefault(key, {"platform": key, "platform_label": row["platform_label"],
+                                         "published": 0, "indexed": 0, "cited": 0})
+        d["published"] += 1
+        d["indexed"] += 1 if row["indexed"] else 0
+        d["cited"] += 1 if row["cited"] else 0
+    total = len(rows)
+    indexed = sum(1 for x in rows if x["indexed"])
+    cited = sum(1 for x in rows if x["cited"])
+    return {
+        "published_count": total,
+        "indexed_count": indexed,
+        "cited_count": cited,
+        "index_rate": round(indexed / total, 4) if total else None,
+        "citation_rate": round(cited / total, 4) if total else None,
+        "by_platform": sorted(by_platform.values(), key=lambda x: -x["published"]),
+        "urls": rows[:100],
+        "note": "有效覆盖 = 已发布且有链接的我方 URL 中，被收录（收录监测记录）或被 AI 回答引用的数量；未收录/未引用同样计入分母",
+    }
+
+
 def _delta(base: dict, post: dict) -> dict:
     out = {}
     for d in METRIC_DEFS:
@@ -156,6 +249,8 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
             "product_id": None, "metric_definitions": METRIC_DEFS,
             "baseline": aggregate_runs([], []), "post": aggregate_runs([], []),
             "comparison": {"available": False, "reason": "请选择商品"},
+            "measurement": compute_measurement([], [], [], [], set()),
+            "coverage": compute_coverage([], [], []),
             "trend": [], "available": {"engines": [], "questions": [], "channels": []},
         }
 
@@ -164,6 +259,11 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
                 .join(ContentArticle, ContentPublication.article_id == ContentArticle.id)
                 .filter(ContentArticle.product_id == product.id).all())
     published_urls = [p.url for p in all_pubs if p.status == "published" and p.url and p.url.strip()]
+    all_product_runs = (db.query(AiAnalysisRun)
+                        .filter(AiAnalysisRun.product_id == product.id)
+                        .order_by(AiAnalysisRun.created_at.asc(), AiAnalysisRun.id.asc()).all())
+    monitors_all = (db.query(IndexMonitorRecord)
+                    .filter(IndexMonitorRecord.product_id == product.id).all())
 
     query = db.query(AiAnalysisRun).filter(AiAnalysisRun.product_id == product.id)
     if engine.strip():
@@ -218,6 +318,7 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
     common = base_keys & post_keys
     base_m = [r for r in base_all if _qkey(r) in common]
     post_m = [r for r in post_all if _qkey(r) in common]
+    measurement = compute_measurement(base_all, post_all, base_m, post_m, common)
     if common and base_m and post_m:
         bm, pm = aggregate_runs(base_m, published_urls), aggregate_runs(post_m, published_urls)
         comparison = {
@@ -241,6 +342,7 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
         trend.append({
             "run_id": r.id, "created_at": r.created_at.isoformat() if r.created_at else None,
             "phase": ph, "engine": r.engine, "question_id": r.question_id,
+            "sample_index": _sample_index(r), "source": r.source or "",
             "question": (r.question_text or "")[:80],
             "metrics": {k: m[k] for k in counts_keys()},
             "param_accuracy": m["param_accuracy"],
@@ -248,8 +350,7 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
         })
 
     # 可用筛选项
-    all_runs = db.query(AiAnalysisRun).filter(AiAnalysisRun.product_id == product.id).all()
-    engines = sorted({r.engine for r in all_runs if r.engine})
+    engines = sorted({r.engine for r in all_product_runs if r.engine})
     qs = db.query(UserQuestion).filter(UserQuestion.product_id == product.id).order_by(UserQuestion.id.asc()).all()
     questions = [{"id": q.id, "intent": q.intent, "question": q.question, "is_key": bool(q.is_key)} for q in qs]
     pub_channels = sorted({p.platform for p in all_pubs if p.platform})
@@ -273,6 +374,8 @@ def overview(db, product_id: str = "", engine: str = "", question_id: str = "", 
         "baseline": base_stats,
         "post": post_stats,
         "comparison": comparison,
+        "measurement": measurement,
+        "coverage": compute_coverage(all_product_runs, all_pubs, monitors_all),
         "trend": trend,
         "available": {
             "engines": engines, "questions": questions,

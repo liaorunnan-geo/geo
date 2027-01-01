@@ -47,3 +47,28 @@
 - 指标卡 + 对比表：每个指标显示公式、有效样本说明、基线 / 发布后 / 变化。
 - 收录监测表：记录新增与删除。
 - AI 复测趋势表：逐条显示阶段、引擎、问题与各项指标。
+
+## 6. 测量修复：重复采样、来源标注、有效覆盖、站点审计（v0.7.3，2027-01-02）
+
+### 6.1 重复采样与采样元数据
+
+- `ai_analysis_runs.sample_index`（迁移已加列，默认 1）：同问题 × 同引擎 × 同阶段的第几次重复采样；
+- `POST /api/ai-analysis/runs` 支持 `source`（`browser` / `api` / `manual`）、`search_enabled`（不再写死 True）、`sample_index`（1~99）；`GET` 返回上述字段；
+- AI 推荐分析录入弹窗新增「采样来源 / 第几次重复采样 / 测试批次 / 开启联网搜索」，并提示每问题每引擎每阶段至少 3 次重复采样；
+- 效果页新增「采样充分性（重复采样）」卡片：按引擎统计基线/发布后样本量；`measurement.comparison.repeats_ok` 仅当配对问题集中每个引擎的基线与复测样本均 ≥3 时为 true；否则返回 `warning`（「重复采样不足…」），避免用单次回答判定 GEO 效果；
+- `trend` 每条新增 `sample_index` / `source`，趋势表新增「采样」列。
+
+### 6.2 有效覆盖（替代只看发布篇数）
+
+- `overview` 新增 `coverage`：`{published_count, indexed_count, cited_count, index_rate, citation_rate, by_platform, urls, note}`；
+- 口径：已发布且有链接的 URL 为分母（同一 URL 去重）；收录状态取最近一条收录监测记录（`indexed/not_indexed/pending/unknown/unmonitored`）；被 AI 引用 = 任一 AI 分析记录的引用链接按域名/路径匹配到该已发布 URL；
+- 效果页新增「有效覆盖（发布 → 收录 → 被 AI 引用）」卡片及分平台表；
+- 回归：`tests/test_geo_measurement.py` 覆盖 3 次重复采样达标、采样字段入库、单次采样触发 warning、收录/引用覆盖计数。
+
+### 6.3 站点 / 官方页 GEO 就绪度审计
+
+- 新增 `app/agent/site_audit.py` 与 `POST /api/geo/site-audit`（请求 `{url}`）；
+- 只读检查：HTTPS、HTTP 2xx、robots.txt 是否放行主流 AI 爬虫（GPTBot / OAI-SearchBot / ChatGPT-User / PerplexityBot / Google-Extended / Bytespider / CCBot / ClaudeBot / Baiduspider / Applebot-Extended）、llms.txt、sitemap.xml、JSON-LD 关键类型（Product / FAQPage / Article / Organization / HowTo / Review 等）、title / meta description / H1 / canonical、noindex、可提取正文量、答案结构（H2/H3、列表、表格、FAQ）、作者/时间信号；
+- 输出 0~100 分、A~D 等级、逐项 status（pass/warn/fail/info）、详情与整改建议；拒绝 localhost/内网 IP；
+- 效果页新增「站点 / 官方页 GEO 就绪度审计」卡片，输入官网/官方参数页 URL 即可审计；
+- 回归：`tests/test_site_audit.py`（全通过 100 分、GPTBot 被禁、noindex、无 JSON-LD、内网 URL 400、抓取失败）。

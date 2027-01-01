@@ -7,6 +7,7 @@
 """
 import json
 import os
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -31,6 +32,7 @@ from .agent import (
     pipeline,
     publish_orchestrator,
     question_miner,
+    site_audit,
     skills,
     snapshots,
 )
@@ -52,7 +54,7 @@ from .models import (
     utcnow,
 )
 
-APP_VERSION = os.getenv("APP_VERSION", "0.7.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.7.3")
 BASE_DIR = Path(__file__).resolve().parent
 MAX_UPLOAD = 25 * 1024 * 1024
 
@@ -118,7 +120,9 @@ def info():
                       "/api/questions", "/api/ai-analysis/runs", "/api/content/articles",
                       "/api/content/review-queue", "/api/content/skills", "/api/content/recommend",
                       "/api/products/{id}/content/generate-batch", "/api/content/articles/{id}/recheck",
-                      "/api/publish/tasks", "/api/publish/summary", "/api/stats",
+                      "/api/content/articles/review-batch", "/api/publish/tasks/batch",
+                      "/api/publish/tasks", "/api/publish/queue", "/api/publish/queue/next",
+                      "/api/publish/summary", "/api/stats", "/api/geo/site-audit",
                       "/api/effect/overview", "/api/effect/monitor",
                       "/api/products/{id}/content-strategy", "/api/products/{id}/gap-tasks",
                       "/api/products/{id}/conflicts", "/api/params/{id}/versions"],
@@ -872,6 +876,7 @@ def ai_run_dict(r: AiAnalysisRun) -> dict:
         "id": r.id, "product_id": r.product_id, "engine": r.engine,
         "question": r.question_text, "question_id": r.question_id,
         "phase": r.phase or "baseline", "test_batch": r.test_batch or "",
+        "sample_index": int(getattr(r, "sample_index", 1) or 1), "source": r.source or "browser",
         "answer": r.answer_text,
         "search_enabled": bool(r.search_enabled),
         "recommendations": _j(r.recommendations_json, []),
@@ -973,10 +978,16 @@ def create_ai_run(body: schemas.AiRunCreate, db: Session = Depends(get_db)):
     metrics["content_cited"] = content_cited
     analysis["metrics"] = metrics
     brands = analysis.get("brands") or sorted({r["brand"] for r in analysis["recommendations"] if r.get("brand")})
+    source = (body.source or "browser").strip().lower()
+    if source not in ("browser", "api", "manual"):
+        source = "browser"
+    sample_index = max(1, min(99, int(body.sample_index or 1)))
+    search_enabled = bool(body.search_enabled) if body.search_enabled is not None else True
     run = AiAnalysisRun(
         product_id=product.id if product else None,
-        question_text=question[:2000], engine=engine[:32], search_enabled=True,
+        question_text=question[:2000], engine=engine[:32], search_enabled=search_enabled,
         question_id=qid, phase=phase, test_batch=(body.test_batch or "").strip()[:64],
+        sample_index=sample_index,
         answer_text=answer,
         recommendations_json=json.dumps(analysis["recommendations"], ensure_ascii=False),
         why_json=json.dumps(analysis["why"], ensure_ascii=False),
@@ -987,7 +998,7 @@ def create_ai_run(body: schemas.AiRunCreate, db: Session = Depends(get_db)):
         our_comment=analysis.get("our_comment") or "",
         missing_info_json=json.dumps(analysis["missing_info"], ensure_ascii=False),
         analysis_json=json.dumps(analysis, ensure_ascii=False),
-        source="browser",
+        source=source,
         brand_mentioned=bool(metrics.get("brand_mentioned")),
         model_mentioned=bool(metrics.get("model_mentioned")),
         positive_recommendation=bool(metrics.get("positive_recommendation")),
@@ -1514,14 +1525,27 @@ def recheck_article(aid: int, db: Session = Depends(get_db)):
     return article_dict(a, p.name if p else "")
 
 
-@app.post("/api/content/articles/{aid}/review")
-def review_article(aid: int, body: schemas.ContentReviewRequest, db: Session = Depends(get_db)):
-    """人工审核动作：approve 通过 / reject 驳回（必填意见）/ resubmit 驳回后重新提交。
-    v0.7：通过前必须重新通过结构化事实核验；通过需绑定当前文章版本。"""
-    a = _get_article_or_404(db, aid)
-    action = (body.action or "").strip()
-    reviewer = (body.reviewer or "").strip()[:60] or "人工审核员"
-    note = (body.note or "").strip()[:1000]
+def _duplicate_title_conflicts(db: Session, a: ContentArticle, threshold: float = 0.75):
+    """同一商品下标题高度相似的已通过文章：审核通过前拦截同质化标题（v0.7.3）。
+    只与已通过文章比对：避免两篇待审稿互相阻塞，同时保证同商品不会有多篇同质稿被通过。"""
+    rows = (db.query(ContentArticle)
+            .filter(ContentArticle.product_id == a.product_id,
+                    ContentArticle.id != a.id,
+                    ContentArticle.status == "approved")
+            .all())
+    out = []
+    for other in rows:
+        sim = content_writer.title_similarity(a.title, other.title)
+        if sim >= threshold:
+            out.append((other, sim))
+    out.sort(key=lambda x: -x[1])
+    return out
+
+
+def _apply_article_review(db: Session, a: ContentArticle, action: str, reviewer: str, note: str):
+    """单篇审核动作（单篇与批量审核共用）：approve 通过 / reject 驳回（必填意见）/ resubmit 驳回后重新提交。
+    v0.7：通过前必须重新通过结构化事实核验；通过需绑定当前文章版本；
+    v0.7.3：通过前增加标题差异闸门（同一商品下与已通过文章标题 Jaccard≥0.75 阻断）。"""
     now = utcnow()
     if action not in ("approve", "reject", "resubmit"):
         raise HTTPException(400, "action 仅支持 approve / reject / resubmit")
@@ -1537,6 +1561,13 @@ def review_article(aid: int, body: schemas.ContentReviewRequest, db: Session = D
             errs = check.get("errors") or []
             raise HTTPException(400, "结构化事实核验未通过，禁止审核通过/正式发布：" + "；".join(errs[:3]))
         if action == "approve":
+            dups = _duplicate_title_conflicts(db, a)
+            if dups:
+                other, sim = dups[0]
+                raise HTTPException(
+                    400,
+                    f"标题与文章 #{other.id}《{(other.title or '')[:30]}》相似度 {round(sim * 100)}%，"
+                    f"属于同质标题：请先差异化标题（改稿会自动重新核验并重新进入待审），避免平台去重与 AI 引用稀释")
             a.status = "approved"
             a.approved_version = int(a.version or 1)
             detail = note or "人工审核通过"
@@ -1555,13 +1586,66 @@ def review_article(aid: int, body: schemas.ContentReviewRequest, db: Session = D
         a.approved_version = None
         db.add(ContentReview(article_id=a.id, action="reject", reviewer=reviewer, note=note, created_at=now))
         _set_review_meta(a, "rejected", reviewer, note, now)
-    else:
-        raise HTTPException(400, "action 仅支持 approve / reject / resubmit")
 
+
+@app.post("/api/content/articles/{aid}/review")
+def review_article(aid: int, body: schemas.ContentReviewRequest, db: Session = Depends(get_db)):
+    """人工审核动作：approve 通过 / reject 驳回（必填意见）/ resubmit 驳回后重新提交。
+    v0.7：通过前必须重新通过结构化事实核验；通过需绑定当前文章版本。"""
+    a = _get_article_or_404(db, aid)
+    action = (body.action or "").strip()
+    reviewer = (body.reviewer or "").strip()[:60] or "人工审核员"
+    note = (body.note or "").strip()[:1000]
+    _apply_article_review(db, a, action, reviewer, note)
     db.commit()
     db.refresh(a)
     p = db.get(Product, a.product_id)
     return article_dict(a, p.name if p else "")
+
+
+@app.post("/api/content/articles/review-batch")
+def review_articles_batch(body: schemas.ContentReviewBatchRequest, db: Session = Depends(get_db)):
+    """批量人工审核（v0.7.3）：逐篇执行 approve/reject/resubmit，按篇提交事务；逐条返回成功/失败原因。"""
+    ids = []
+    for x in body.article_ids or []:
+        try:
+            aid = int(x)
+        except Exception:
+            continue
+        if aid not in ids:
+            ids.append(aid)
+    if not ids:
+        raise HTTPException(400, "article_ids 不能为空")
+    if len(ids) > 50:
+        raise HTTPException(400, "单次批量审核上限 50 篇")
+    action = (body.action or "").strip()
+    if action not in ("approve", "reject", "resubmit"):
+        raise HTTPException(400, "action 仅支持 approve / reject / resubmit")
+    reviewer = (body.reviewer or "").strip()[:60] or "人工审核员"
+    note = (body.note or "").strip()[:1000]
+    if action == "reject" and not note:
+        raise HTTPException(400, "驳回必须填写审核意见（原因），便于修改或重新生成")
+    results = []
+    for aid in ids:
+        a = db.get(ContentArticle, aid)
+        if not a:
+            results.append({"article_id": aid, "ok": False, "error": "文章不存在"})
+            continue
+        try:
+            _apply_article_review(db, a, action, reviewer, note)
+            db.commit()
+            db.refresh(a)
+            results.append({"article_id": aid, "ok": True, "status": a.status,
+                            "version": int(a.version or 1)})
+        except HTTPException as e:
+            db.rollback()
+            results.append({"article_id": aid, "ok": False, "error": str(e.detail)})
+        except Exception as e:  # 单篇异常不拖垮整批
+            db.rollback()
+            results.append({"article_id": aid, "ok": False, "error": f"审核失败：{e}"})
+    ok = sum(1 for r in results if r["ok"])
+    return {"action": action, "total": len(ids), "succeeded": ok,
+            "failed": len(ids) - ok, "results": results}
 
 
 @app.get("/api/content/articles/{aid}/reviews")
@@ -1637,10 +1721,9 @@ def _get_publication_or_404(db: Session, pub_id: int) -> ContentPublication:
     return p
 
 
-@app.post("/api/content/articles/{aid}/publish", status_code=201)
-def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depends(get_db)):
-    """发布主 Agent 生成发布任务：仅已审核通过且事实核验通过的文章可发布；绑定文章版本 + 商品数据快照；幂等防重。"""
-    a = _get_article_or_404(db, aid)
+def _create_publication_for_article(db: Session, a: ContentArticle, platform: str = "",
+                                    account: str = "", idempotency_key: str = "") -> ContentPublication:
+    """为单篇文章创建发布任务（单篇 / 批量共用）：校验审核状态与事实核验、绑定版本与商品快照、幂等防重。"""
     if a.status != "approved":
         cur = {"pending_review": "待人工审核", "rejected": "已驳回"}.get(a.status, a.status)
         raise HTTPException(400, f"仅人工审核通过（approved）的文章可以发布，当前状态：{cur}；请先到「内容生产」完成人工审核")
@@ -1656,7 +1739,7 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
     if a.approved_version is None:
         a.approved_version = cur_ver
     product = db.get(Product, a.product_id)
-    platform = (body.platform or a.platform or "").strip()
+    platform = (platform or a.platform or "").strip()
     if platform not in templates.PLATFORM_MAP:
         raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
     disabled_reason = publish_orchestrator.platform_disabled_reason(platform)
@@ -1668,11 +1751,11 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
     article_hash = snapshots.article_content_hash(a)
     psnap = snapshots.product_snapshot(product)
     p_hash = psnap["snapshot_hash"]
-    idem = (body.idempotency_key or "").strip()[:160] or \
+    idem = (idempotency_key or "").strip()[:160] or \
         f"art{a.id}-v{cur_ver}-{platform}-{article_hash[:12]}-{p_hash[:12]}"
     existing_idem = db.query(ContentPublication).filter(ContentPublication.idempotency_key == idem).first()
     if existing_idem:
-        return publication_dict(existing_idem)   # 幂等：同键重复请求返回同一任务，不重复创建/发布
+        return existing_idem   # 幂等：同键重复请求返回同一任务，不重复创建/发布
 
     existing = (db.query(ContentPublication)
                 .filter(ContentPublication.article_id == a.id, ContentPublication.platform == platform,
@@ -1681,7 +1764,7 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
     if existing:
         st = publish_orchestrator.KIND_LABELS.get(existing.status, existing.status)
         raise HTTPException(400, f"该文章在「{existing.platform_label}」已有发布任务 #{existing.id}（{st}），请勿重复创建")
-    account = (body.account or "").strip()[:120]
+    account = (account or "").strip()[:120]
     try:
         data = publish_orchestrator.prepare_publication(a, platform, account)
     except ValueError as e:
@@ -1708,10 +1791,64 @@ def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depe
         db.rollback()
         existing_idem = db.query(ContentPublication).filter(ContentPublication.idempotency_key == idem).first()
         if existing_idem:
-            return publication_dict(existing_idem)
+            return existing_idem
         raise HTTPException(409, "发布任务并发创建冲突，请刷新后重试")
     db.refresh(pub)
+    return pub
+
+
+@app.post("/api/content/articles/{aid}/publish", status_code=201)
+def create_publication(aid: int, body: schemas.PublishCreate, db: Session = Depends(get_db)):
+    """发布主 Agent 生成发布任务：仅已审核通过且事实核验通过的文章可发布；绑定文章版本 + 商品数据快照；幂等防重。"""
+    a = _get_article_or_404(db, aid)
+    pub = _create_publication_for_article(db, a, body.platform, body.account, body.idempotency_key)
     return publication_dict(pub)
+
+
+@app.post("/api/publish/tasks/batch", status_code=201)
+def create_publications_batch(body: schemas.PublishBatchCreate, db: Session = Depends(get_db)):
+    """批量生成发布任务（v0.7.3）：逐篇校验事实核验 / 版本 / 快照，按篇提交；逐条返回成功/失败原因。
+    platform 留空时按每篇文章原平台；指定 platform 时全部文章投该平台。"""
+    ids = []
+    for x in body.article_ids or []:
+        try:
+            aid = int(x)
+        except Exception:
+            continue
+        if aid not in ids:
+            ids.append(aid)
+    if not ids:
+        raise HTTPException(400, "article_ids 不能为空")
+    if len(ids) > 50:
+        raise HTTPException(400, "单次批量发布上限 50 篇")
+    platform = (body.platform or "").strip()
+    if platform:
+        if platform not in templates.PLATFORM_MAP:
+            raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+        disabled_reason = publish_orchestrator.platform_disabled_reason(platform)
+        if disabled_reason:
+            raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」已停用发布：{disabled_reason}")
+        if platform not in publish_orchestrator.PUBLISH_PLAYBOOKS:
+            raise HTTPException(400, f"平台「{templates.PLATFORM_MAP[platform]['name']}」暂未配置浏览器发布剧本")
+    account = (body.account or "").strip()[:120]
+    results = []
+    for aid in ids:
+        a = db.get(ContentArticle, aid)
+        if not a:
+            results.append({"article_id": aid, "ok": False, "error": "文章不存在"})
+            continue
+        try:
+            pub = _create_publication_for_article(db, a, platform, account, "")
+            db.refresh(pub)
+            results.append({"article_id": aid, "ok": True, "task": publication_dict(pub)})
+        except HTTPException as e:
+            db.rollback()
+            results.append({"article_id": aid, "ok": False, "error": str(e.detail)})
+        except Exception as e:  # 单篇异常不拖垮整批
+            db.rollback()
+            results.append({"article_id": aid, "ok": False, "error": f"生成发布任务失败：{e}"})
+    created = sum(1 for r in results if r["ok"])
+    return {"total": len(ids), "created": created, "failed": len(ids) - created, "tasks": results}
 
 
 @app.get("/api/content/articles/{aid}/cover")
@@ -1769,10 +1906,18 @@ def _expire_publication(db: Session, p: ContentPublication, reason: str):
     db.commit()
 
 
-@app.post("/api/publish/tasks/{pub_id}/claim")
-def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session = Depends(get_db)):
-    """浏览器发布子Agent 领取任务：原子条件更新防并发重复领取；领取前校验文章版本/快照绑定。"""
-    p = _get_publication_or_404(db, pub_id)
+_PUBLISH_QUEUE_LOCK = threading.Lock()
+
+
+def _publish_cooldown_seconds() -> int:
+    try:
+        return max(0, int(os.getenv("PUBLISH_PLATFORM_COOLDOWN_SECONDS", "0") or 0))
+    except Exception:
+        return 0
+
+
+def _claim_publication(db: Session, p: ContentPublication, worker: str) -> ContentPublication:
+    """原子领取单个任务（单任务领取与队列领取共用）：先校验版本/快照绑定，再条件 UPDATE 防并发。"""
     if p.status not in ("queued", "draft_saved"):
         st = publish_orchestrator.KIND_LABELS.get(p.status, p.status)
         raise HTTPException(400, f"仅待发布（queued）或已存草稿（draft_saved）任务可领取，当前任务 #{p.id} 状态：{st}")
@@ -1783,16 +1928,15 @@ def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session 
         _expire_publication(db, p, "发布任务版本/快照失效：" + "；".join(issues))
         raise HTTPException(409, "发布任务已失效：" + "；".join(issues))
     now = utcnow()
-    worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
     res = db.execute(
         update(ContentPublication)
-        .where(ContentPublication.id == pub_id, ContentPublication.status.in_(["queued", "draft_saved"]))
+        .where(ContentPublication.id == p.id, ContentPublication.status.in_(["queued", "draft_saved"]))
         .values(status="processing", worker=worker, claimed_at=now)
     )
     if res.rowcount != 1:
         db.rollback()
         raise HTTPException(409, "任务已被其他执行者领取或状态已变更，请刷新后查看")
-    p = db.get(ContentPublication, pub_id)
+    p = db.get(ContentPublication, p.id)
     meta = _j(p.meta_json, {})
     be = meta.get("browser_execution") if isinstance(meta.get("browser_execution"), dict) else {}
     be.update({"status": "processing", "worker": worker, "started_at": _iso(now)})
@@ -1800,7 +1944,89 @@ def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session 
     p.meta_json = json.dumps(meta, ensure_ascii=False)
     db.commit()
     db.refresh(p)
+    return p
+
+
+@app.post("/api/publish/tasks/{pub_id}/claim")
+def claim_publication_task(pub_id: int, body: schemas.PublishClaim, db: Session = Depends(get_db)):
+    """浏览器发布子Agent 领取任务：原子条件更新防并发重复领取；领取前校验文章版本/快照绑定。"""
+    p = _get_publication_or_404(db, pub_id)
+    worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
+    p = _claim_publication(db, p, worker)
     return publication_dict(p)
+
+
+@app.get("/api/publish/queue")
+def get_publish_queue(limit: int = 30, db: Session = Depends(get_db)):
+    """发布队列（v0.7.3）：按创建时间 FIFO 展示待发布任务 + 正在发布任务；用于批量发布与浏览器子Agent 串行执行。"""
+    try:
+        lim = max(1, min(200, int(limit or 30)))
+    except Exception:
+        lim = 30
+    q = (db.query(ContentPublication)
+         .filter(ContentPublication.status == "queued")
+         .order_by(ContentPublication.created_at.asc(), ContentPublication.id.asc()))
+    processing = (db.query(ContentPublication)
+                  .filter(ContentPublication.status == "processing")
+                  .order_by(ContentPublication.claimed_at.asc(), ContentPublication.id.asc()).all())
+    return {
+        "total_queued": q.count(),
+        "queued": [publication_dict(x) for x in q.limit(lim).all()],
+        "processing": [publication_dict(x) for x in processing],
+        "cooldown_seconds": _publish_cooldown_seconds(),
+        "rule": "按创建时间 FIFO；同一平台同时只允许 1 个发布中任务；可用 PUBLISH_PLATFORM_COOLDOWN_SECONDS 设置同平台两次发布的最小间隔",
+    }
+
+
+@app.post("/api/publish/queue/next")
+def claim_next_publication(body: schemas.PublishQueueNext, db: Session = Depends(get_db)):
+    """领取发布队列中的下一个可执行任务（v0.7.3）：FIFO + 同平台串行 + 可选冷却 + 原子防重领取。
+    draft_saved 草稿不进入队列，需按任务 id 单独 claim 续发。"""
+    worker = (body.worker or "").strip()[:120] or "browser-publisher-subagent"
+    platform_filter = (body.platform or "").strip()
+    if platform_filter and platform_filter not in templates.PLATFORM_MAP:
+        raise HTTPException(400, f"platform 仅支持：{'/'.join(templates.PLATFORM_MAP)}")
+    with _PUBLISH_QUEUE_LOCK:
+        now = utcnow()
+        cooldown = _publish_cooldown_seconds()
+        busy = {p.platform for p in (db.query(ContentPublication)
+                                     .filter(ContentPublication.status == "processing").all())}
+        last_published = {}
+        if cooldown > 0:
+            for pp in (db.query(ContentPublication)
+                       .filter(ContentPublication.status == "published")
+                       .order_by(ContentPublication.finished_at.desc()).all()):
+                if pp.platform not in last_published:
+                    last_published[pp.platform] = pp.finished_at or pp.updated_at or pp.created_at
+        candidates = (db.query(ContentPublication)
+                      .filter(ContentPublication.status == "queued")
+                      .order_by(ContentPublication.created_at.asc(), ContentPublication.id.asc())
+                      .limit(200).all())
+        for cand in candidates:
+            if platform_filter and cand.platform != platform_filter:
+                continue
+            if cand.platform in busy:
+                continue
+            if cooldown > 0 and cand.platform in last_published:
+                last_dt = last_published[cand.platform]
+                if last_dt and (now - last_dt).total_seconds() < cooldown:
+                    continue
+            try:
+                claimed = _claim_publication(db, cand, worker)
+                busy.add(cand.platform)
+                remaining = (db.query(ContentPublication)
+                             .filter(ContentPublication.status == "queued").count())
+                return {"task": publication_dict(claimed), "queue_remaining": remaining,
+                        "message": "已领取下一个发布任务"}
+            except HTTPException as e:
+                if e.status_code == 409:
+                    db.rollback()
+                    continue
+                raise
+        remaining = (db.query(ContentPublication)
+                     .filter(ContentPublication.status == "queued").count())
+        return {"task": None, "queue_remaining": remaining,
+                "message": "队列中没有可领取的任务（可能为空、同平台有其他任务在发布中，或处于冷却期）"}
 
 
 @app.post("/api/publish/tasks/{pub_id}/result")
@@ -2058,6 +2284,15 @@ def update_gap_task(tid: int, body: schemas.GapTaskUpdate, db: Session = Depends
 
 
 # ---------------------------------------------------------------- 模块七：GEO 效果监测
+
+@app.post("/api/geo/site-audit")
+def geo_site_audit(body: schemas.SiteAuditRequest):
+    """站点 / 官方商品页 GEO 就绪度审计（只读 GET）：robots 放行 AI 爬虫、llms.txt、sitemap、JSON-LD、可提取正文。"""
+    try:
+        return site_audit.audit_url(body.url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
 
 @app.get("/api/effect/overview")
 def effect_overview(product_id: str = "", engine: str = "", question_id: str = "",

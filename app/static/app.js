@@ -19,6 +19,7 @@
   /* 模块四：内容生产（跨页面保留工作台状态） */
   const CONTENT_FILTER = { platform: '', persona: '', status: '' };
   const CONTENT_FORM = { productId: '', persona: 'student', platform: '', extra: '', rec: null, questions: [], selected: {}, customizedQuestions: false };
+  const CONTENT_SELECTED = new Set();   // 内容页：勾选待批量审核的文章 id
   const BATCH_FORM = { personas: null, platforms: null };
   let BATCH_LAST_HTML = '';
   const ART_STATUS_LABEL = { pending_review: '待人工审核', approved: '审核通过', rejected: '已驳回', draft: '待人工审核' };
@@ -26,6 +27,7 @@
   const REVIEW_ACTION_LABEL = { submit: '提交审核', approve: '审核通过', reject: '驳回', resubmit: '重新提交审核' };
   /* 模块六：发布中心 */
   const PUB_FILTER = { status: '' };
+  const PUB_SELECTED = new Set();        // 发布页：勾选批量建任务的已通过文章 id
   let PUBLISH_DISABLED = {};
   /* 模块七：效果监测 */
   const EFFECT_FILTER = { productId: '', engine: '', questionId: '', channel: '', dateFrom: '', dateTo: '', publicationId: '' };
@@ -766,6 +768,8 @@
         '<span class="muted small">#' + r.id + ' · ' + fmtTime(r.created_at) + '</span>' +
         (r.our_mentioned ? '<span class="badge verified">提到目标型号</span>' : '<span class="badge draft">未提目标型号</span>') +
         '<span class="tag-soft">' + (r.phase === 'post' ? '发布后复测' : '基线') + '</span>' +
+        '<span class="tag-soft" title="同问题同引擎同阶段的第几次重复采样">第 ' + esc(String(r.sample_index || 1)) + ' 次采样</span>' +
+        '<span class="tag-soft" title="采样来源">' + (r.source === 'api' ? 'API 采样' : (r.source === 'manual' ? '人工录入' : '浏览器采样')) + '</span>' +
         (r.question_id ? '<span class="tag-soft">问题 #' + r.question_id + '</span>' : '') +
         '<button class="btn btn-sm btn-del-ai" data-id="' + r.id + '">删除</button>' +
       '</div>' +
@@ -867,6 +871,13 @@
             '<option value="post">发布后复测</option>' +
           '</select></label>' +
         '</div>' +
+        '<div class="row">' +
+          '<label style="flex:1">采样来源<select id="ai-source"><option value="browser">浏览器人工复制</option><option value="api">API 调用</option><option value="manual">人工录入</option></select></label>' +
+          '<label style="flex:1">第几次重复采样<input id="ai-sample-index" type="number" min="1" max="99" value="1"></label>' +
+          '<label style="flex:1">测试批次<input id="ai-test-batch" placeholder="如 post-20270102"></label>' +
+          '<label style="flex:1;align-self:flex-end"><span class="muted small"><input type="checkbox" id="ai-search" checked> 开启联网搜索</span></label>' +
+        '</div>' +
+        '<p class="hint">GEO 测量要求：同一问题 × 同一引擎 × 每阶段至少 3 次重复采样（第 1/2/3 次），否则效果对比只作参考；每次提问请新开会话。</p>' +
         '<label>消费者问题<textarea id="ai-question" rows="2" placeholder="如：预算 200 元，想买一个放在卧室的电风扇，要求晚上睡觉安静、比较省电，有哪些具体型号推荐？"></textarea></label>' +
         '<label>AI 回答全文（联网搜索）<textarea id="ai-answer" rows="7" placeholder="把 AI 回答完整复制到这里（含推荐型号/理由/选购要点）"></textarea></label>' +
         '<label>引用网页（可选，每行一条：站点|标题|链接|备注）<textarea id="ai-cites" rows="4" placeholder="什么值得买|小米1X升级版评测|https://post.smzdm.com/p/xxx/|给出噪声/功率实测"></textarea></label>' +
@@ -885,6 +896,10 @@
         citations: $('#ai-cites').value.trim(),
         product_id: $('#ai-product').value ? Number($('#ai-product').value) : null,
         phase: $('#ai-phase') ? $('#ai-phase').value : '',
+        source: $('#ai-source') ? $('#ai-source').value : 'browser',
+        search_enabled: $('#ai-search') ? $('#ai-search').checked : true,
+        sample_index: Math.max(1, Math.min(99, parseInt(($('#ai-sample-index') && $('#ai-sample-index').value) || '1', 10) || 1)),
+        test_batch: ($('#ai-test-batch') && $('#ai-test-batch').value || '').trim(),
       };
       if (!body.question || !body.answer) return toast('问题与 AI 回答全文必填', 'warn');
       const btn = $('#ai-save');
@@ -1154,6 +1169,70 @@
     try { return localStorage.getItem('geo_reviewer') || '人工审核员'; } catch (e) { return '人工审核员'; }
   }
 
+  function showBatchResultModal(title, results, idKey) {
+    const fails = (results || []).filter((x) => !x.ok);
+    const ok = (results || []).length - fails.length;
+    openModal(
+      '<h3>' + esc(title) + '</h3>' +
+      '<div class="muted small">成功 ' + ok + ' 条 · 失败 ' + fails.length + ' 条</div>' +
+      (fails.length
+        ? '<div class="art-warn" style="margin-top:10px"><div class="art-warn-title">失败明细（其余已成功）</div><ul>' +
+          fails.map((f) => '<li>#' + esc(String(f[idKey] !== undefined ? f[idKey] : '')) + '：' + esc(f.error || '未知错误') + '</li>').join('') +
+          '</ul></div>'
+        : '') +
+      '<div class="modal-actions"><button class="btn btn-primary" id="batch-result-close">知道了</button></div>');
+    $('#batch-result-close').addEventListener('click', closeModal);
+  }
+
+  function syncContentSelection(articles) {
+    const pending = (articles || []).filter((a) => (a.status || 'pending_review') === 'pending_review');
+    const ids = new Set(pending.map((a) => Number(a.id)));
+    Array.from(CONTENT_SELECTED).forEach((id) => { if (!ids.has(Number(id))) CONTENT_SELECTED.delete(id); });
+    const cnt = $('#batch-review-count');
+    if (cnt) cnt.textContent = '已选 ' + CONTENT_SELECTED.size + ' 篇';
+    const all = $('#chk-select-all-pending');
+    if (all) {
+      all.checked = ids.size > 0 && CONTENT_SELECTED.size === ids.size;
+      all.indeterminate = CONTENT_SELECTED.size > 0 && CONTENT_SELECTED.size < ids.size;
+    }
+    const ba = $('#btn-batch-approve'), br = $('#btn-batch-reject');
+    if (ba) ba.disabled = !CONTENT_SELECTED.size;
+    if (br) br.disabled = !CONTENT_SELECTED.size;
+  }
+
+  function syncPubSelection(articles) {
+    const selectable = (articles || []).filter((a) => !PUBLISH_DISABLED[a.platform]);
+    const ids = new Set(selectable.map((a) => Number(a.id)));
+    Array.from(PUB_SELECTED).forEach((id) => { if (!ids.has(Number(id))) PUB_SELECTED.delete(id); });
+    const cnt = $('#pub-batch-count');
+    if (cnt) cnt.textContent = '已选 ' + PUB_SELECTED.size + ' 篇';
+    const all = $('#chk-pub-select-all');
+    if (all) {
+      all.checked = ids.size > 0 && PUB_SELECTED.size === ids.size;
+      all.indeterminate = PUB_SELECTED.size > 0 && PUB_SELECTED.size < ids.size;
+    }
+    const btn = $('#btn-batch-pub');
+    if (btn) btn.disabled = !PUB_SELECTED.size;
+  }
+
+  function fmtCounts(obj) {
+    const keys = Object.keys(obj || {});
+    if (!keys.length) return '无';
+    return keys.map((k) => esc(k) + ' ' + esc(String(obj[k]))).join(' / ');
+  }
+
+  function renderSiteAudit(r) {
+    if (r.error) return '<span class="art-warn-flag">' + esc(r.error) + '</span>';
+    const labels = { pass: '通过', warn: '提醒', fail: '失败', info: '信息' };
+    const rows = (r.checks || []).map((c) =>
+      '<tr><td><b>' + esc(c.name) + '</b></td>' +
+      '<td><span class="badge ' + (c.status === 'pass' ? 'verified' : (c.status === 'fail' ? 'rejected' : 'draft')) + '">' + esc(labels[c.status] || c.status) + '</span></td>' +
+      '<td class="small">' + esc(c.detail || '') + '</td>' +
+      '<td class="small muted">' + esc(c.recommendation || '') + '</td></tr>').join('');
+    return '<div class="muted small">' + esc(r.summary || '') + ' · 最终地址：' + esc(r.final_url || r.url) + '</div>' +
+      '<div class="tbl-wrap" style="margin-top:6px"><table class="tbl"><thead><tr><th>检查项</th><th>结果</th><th>详情</th><th>建议</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
   function orchestrationBlock(meta) {
     const orch = meta.orchestration;
     if (!orch || !orch.steps || !orch.steps.length) {
@@ -1300,6 +1379,9 @@
     const orch = meta.orchestration;
     return '<div class="card article-card" data-aid="' + a.id + '">' +
       '<div class="art-head">' +
+        (status === 'pending_review'
+          ? '<label class="art-select" title="勾选后可批量审核"><input type="checkbox" class="art-select-cb" data-aid="' + a.id + '"' + (CONTENT_SELECTED.has(a.id) ? ' checked' : '') + '> 选择</label>'
+          : '') +
         '<span class="plat-badge plat-' + esc(a.platform) + '">' + esc(a.platform_label || a.platform) + '</span>' +
         '<span class="persona-chip">' + esc(a.persona_label || a.persona) + '</span>' +
         '<span class="muted small">商品：<a href="#/products/' + a.product_id + '">' + esc(a.product_name || ('#' + a.product_id)) + '</a></span>' +
@@ -1377,6 +1459,12 @@
       const a = articles.find((x) => x.id === Number(card.dataset.aid));
       if (!a) return;
       const q = (sel) => $(sel, card);
+      if (q('.art-select-cb')) q('.art-select-cb').addEventListener('change', () => {
+        const cb = q('.art-select-cb');
+        const id = Number(cb.dataset.aid);
+        if (cb.checked) CONTENT_SELECTED.add(id); else CONTENT_SELECTED.delete(id);
+        syncContentSelection(articles);
+      });
       if (q('.btn-review-article')) q('.btn-review-article').addEventListener('click', () => openReviewModal(a));
       if (q('.btn-gopublish-article')) q('.btn-gopublish-article').addEventListener('click', () => { location.hash = '#/publish'; });
       if (q('.btn-resubmit-article')) q('.btn-resubmit-article').addEventListener('click', async () => {
@@ -1461,6 +1549,7 @@
   async function viewContent() {
     const res = await Promise.all([api('/products'), api('/content/articles'), api('/content/review-summary')]);
     const products = res[0], articles = res[1], summary = res[2] || {};
+    syncContentSelection(articles);
     const personas = META.personas || [];
     const platforms = META.platforms || [];
     if (!CONTENT_FORM.productId || !products.some((p) => String(p.id) === String(CONTENT_FORM.productId))) {
@@ -1565,7 +1654,15 @@
           '<select id="cf-filter-status">' + statusFilterOpts + '</select>' +
           '<select id="cf-filter-platform">' + platFilterOpts + '</select>' +
           '<select id="cf-filter-persona">' + persFilterOpts + '</select>' +
-          '<span class="muted small">待审核文章点「人工审核」查看自动核对报告并通过 / 驳回；通过或驳回后修改内容会自动重新进入待审核</span>' +
+          '<span class="muted small">单篇点「人工审核」查看报告；也可勾选多篇批量通过 / 驳回（逐篇事实核验，失败原因单独列出）</span>' +
+        '</div>' +
+        '<div class="batch-review-bar">' +
+          '<label class="batch-check"><input type="checkbox" id="chk-select-all-pending"> 全选待审核</label>' +
+          '<span class="muted small" id="batch-review-count">已选 ' + CONTENT_SELECTED.size + ' 篇</span>' +
+          '<input id="batch-reviewer" placeholder="审核员" value="' + esc(reviewerName()) + '" style="width:120px">' +
+          '<span class="grow"></span>' +
+          '<button class="btn btn-ok btn-sm" id="btn-batch-approve">批量通过</button>' +
+          '<button class="btn btn-danger-ghost btn-sm" id="btn-batch-reject">批量驳回</button>' +
         '</div>' +
         (filtered.length ? filtered.map((a, i) => articleCard(a, i)).join('')
           : '<div class="empty-card">' + (articles.length ? '当前筛选条件下没有文章。' :
@@ -1665,6 +1762,44 @@
     });
 
     bindArticleActions(articles);
+    syncContentSelection(articles);
+    const allPending = $('#chk-select-all-pending');
+    if (allPending) allPending.addEventListener('change', () => {
+      $$('.art-select-cb', $('#app')).forEach((cb) => {
+        cb.checked = allPending.checked;
+        const id = Number(cb.dataset.aid);
+        if (allPending.checked) CONTENT_SELECTED.add(id); else CONTENT_SELECTED.delete(id);
+      });
+      syncContentSelection(articles);
+    });
+    const batchReview = async (action) => {
+      const ids = Array.from(CONTENT_SELECTED);
+      if (!ids.length) return toast('请先勾选待审核文章', 'warn');
+      const reviewer = (($('#batch-reviewer') && $('#batch-reviewer').value) || '').trim() || reviewerName();
+      let note = '';
+      if (action === 'reject') {
+        note = (window.prompt('批量驳回原因（必填，会写入每篇文章审核记录）：') || '').trim();
+        if (!note) return toast('驳回必须填写审核意见', 'warn');
+      } else if (!confirm('确认批量通过所选 ' + ids.length + ' 篇文章？逐篇重新执行事实核验、标题差异化与版本绑定；不合规的会单独失败并列出。')) {
+        return;
+      }
+      try { localStorage.setItem('geo_reviewer', reviewer); } catch (e) { /* ignore */ }
+      const btns = [$('#btn-batch-approve'), $('#btn-batch-reject')];
+      btns.forEach((b) => { if (b) b.disabled = true; });
+      try {
+        const r = await api('/content/articles/review-batch', { method: 'POST', body: { article_ids: ids, action: action, reviewer: reviewer, note: note } });
+        toast((action === 'approve' ? '批量通过' : '批量驳回') + '：成功 ' + r.succeeded + ' / ' + r.total + (r.failed ? '，失败 ' + r.failed : ''), r.failed ? 'warn' : 'ok');
+        CONTENT_SELECTED.clear();
+        if (r.failed) showBatchResultModal('批量审核结果', r.results, 'article_id');
+        render();
+      } catch (e) {
+        toast(e.message, 'err');
+        btns.forEach((b) => { if (b) b.disabled = false; });
+      }
+    };
+    const bApprove = $('#btn-batch-approve'), bReject = $('#btn-batch-reject');
+    if (bApprove) bApprove.addEventListener('click', () => batchReview('approve'));
+    if (bReject) bReject.addEventListener('click', () => batchReview('reject'));
   }
 
   /* ---------------- 批量生成（v0.7.2：一次产出多篇） ---------------- */
@@ -1816,7 +1951,7 @@
     const warns = checks.filter((c) => c.status === 'warn').length;
     const canCancel = p.status === 'queued';
     const canRetry = p.status === 'failed' || p.status === 'canceled';
-    const canCopyPrompt = p.status === 'queued';
+    const canCopyPrompt = p.status === 'queued' || p.status === 'processing';
     return '<div class="card pub-card" data-pid="' + p.id + '">' +
       '<div class="art-head">' +
         '<span class="plat-badge plat-' + esc(p.platform) + '">' + esc(p.platform_label) + '</span>' +
@@ -1936,9 +2071,11 @@
       api('/content/articles?status=approved'),
       api('/publish/tasks'),
       api('/publish/summary'),
+      api('/publish/queue'),
     ]);
-    const articles = res[0], tasks = res[1], summary = res[2] || {};
+    const articles = res[0], tasks = res[1], summary = res[2] || {}, queue = res[3] || {};
     PUBLISH_DISABLED = summary.disabled_platforms || {};
+    syncPubSelection(articles);
     const platforms = META.platforms || [];
     const disabledKeys = Object.keys(PUBLISH_DISABLED);
     const enabledPlatforms = platforms.filter((p) => !PUBLISH_DISABLED[p.key]);
@@ -1948,8 +2085,10 @@
 
     const approvedHtml = articles.length ? articles.map((a) => {
       const curReview = (a.meta || {}).review || {};
+      const canPub = !PUBLISH_DISABLED[a.platform];
       return '<div class="pub-approved" data-aid="' + a.id + '">' +
         '<div class="pub-approved-main">' +
+          '<label class="art-select" title="' + (canPub ? '勾选后可批量生成发布任务' : '平台已停用，不可发布') + '"><input type="checkbox" class="pub-select-cb" data-aid="' + a.id + '"' + (PUB_SELECTED.has(a.id) ? ' checked' : '') + (canPub ? '' : ' disabled') + '> 选择</label>' +
           '<span class="plat-badge plat-' + esc(a.platform) + '">' + esc(a.platform_label) + '</span>' +
           '<span class="persona-chip">' + esc(a.persona_label) + '</span>' +
           '<b>' + esc(a.title) + '</b>' +
@@ -1961,6 +2100,17 @@
 
     const pipeline = ['① 发布前检查', '② 发布包组装', '③ 封面制作', '④ 浏览器发布子Agent（选平台技能）', '⑤ 人工确认发布', '⑥ 结果回填'];
     const pipelineHtml = pipeline.map((s, i) => (i ? '<span class="arr">→</span>' : '') + '<span class="pipe-node' + (i === 3 ? ' pipe-human' : '') + '">' + s + '</span>').join('');
+
+    const qItems = (queue.queued || []).map((p, i) =>
+      '<li><b>#' + (i + 1) + '</b> ' + pubBadge(p.status) + ' <span class="plat-badge plat-' + esc(p.platform) + '">' + esc(p.platform_label || p.platform) + '</span> 任务 #' + p.id + ' · 《' + esc((p.article_title || '').slice(0, 40)) + '》</li>').join('');
+    const procItems = (queue.processing || []).map((p) =>
+      '<li>' + pubBadge(p.status) + ' <span class="plat-badge plat-' + esc(p.platform) + '">' + esc(p.platform_label || p.platform) + '</span> 任务 #' + p.id + ' · 《' + esc((p.article_title || '').slice(0, 40)) + '》 · 执行者 ' + esc(p.worker || '—') + '</li>').join('');
+    const queueHtml = (qItems || procItems)
+      ? '<div class="queue-box"><div class="ai-block-title">排队中（' + ((queue.queued || []).length) + '）</div>' +
+        (qItems ? '<ol class="queue-list">' + qItems + '</ol>' : '<div class="muted small">暂无</div>') +
+        '<div class="ai-block-title" style="margin-top:8px">发布中（' + ((queue.processing || []).length) + '）</div>' +
+        (procItems ? '<ul class="queue-list">' + procItems + '</ul>' : '<div class="muted small">暂无</div>') + '</div>'
+      : '<div class="empty-card">队列为空。勾选审核通过的文章批量生成发布任务后，任务会按创建顺序排队。</div>';
 
     $('#app').innerHTML =
       '<header class="page-head">' +
@@ -1986,12 +2136,28 @@
         }).join('；') + '</div>' : '') +
       '</section>' +
       '<section>' +
-        '<div class="section-head"><h2>可发布文章（人工审核通过）</h2><span class="muted small">共 ' + articles.length + ' 篇</span></div>' +
+        '<div class="section-head"><h2>可发布文章（人工审核通过）</h2><span class="muted small">共 ' + articles.length + ' 篇 · 已选 ' + PUB_SELECTED.size + ' 篇</span></div>' +
+        '<div class="batch-review-bar">' +
+          '<label class="batch-check"><input type="checkbox" id="chk-pub-select-all"> 全选可发布文章</label>' +
+          '<span class="muted small" id="pub-batch-count">已选 ' + PUB_SELECTED.size + ' 篇</span>' +
+          '<span class="muted small">· 每篇按原平台建任务（已停用平台不可选）</span>' +
+          '<span class="grow"></span>' +
+          '<button class="btn btn-primary btn-sm" id="btn-batch-pub">批量生成发布任务</button>' +
+          '<button class="btn btn-sm" id="btn-copy-queue-prompt">复制队列执行指令</button>' +
+        '</div>' +
         '<div class="card pub-approved-list">' + approvedHtml + '</div>' +
       '</section>' +
+      '<section class="card" id="publish-queue-card">' +
+        '<div class="cat-head"><h3>发布队列（FIFO · 同平台串行）</h3><span class="muted small">待发布 ' + (queue.total_queued || 0) + ' 个 · 发布中 ' + ((queue.processing || []).length) + ' 个' + (queue.cooldown_seconds ? ' · 同平台冷却 ' + queue.cooldown_seconds + 's' : '') + '</span></div>' +
+        '<div class="row" style="align-items:center;margin-bottom:8px">' +
+          '<button class="btn btn-primary btn-sm" id="btn-claim-next">领取下一个任务</button>' +
+          '<span class="muted small grow">浏览器发布子Agent 每次领取 1 个：按创建时间 FIFO、同一平台串行；草稿（draft_saved）不进队列，按任务 id 续发</span>' +
+        '</div>' +
+        queueHtml +
+      '</section>' +
       '<section>' +
-        '<div class="section-head"><h2>发布任务队列</h2><span class="muted small">共 ' + tasks.length + ' 条' + (filtered.length !== tasks.length ? ' · 当前显示 ' + filtered.length + ' 条' : '') + '</span></div>' +
-        '<div class="content-filters"><select id="pub-filter-status">' + statusOpts + '</select><span class="muted small">待发布任务由浏览器发布子Agent 领取（POST /api/publish/tasks/{id}/claim）并回填结果（POST /api/publish/tasks/{id}/result）</span></div>' +
+        '<div class="section-head"><h2>发布任务列表</h2><span class="muted small">共 ' + tasks.length + ' 条' + (filtered.length !== tasks.length ? ' · 当前显示 ' + filtered.length + ' 条' : '') + '</span></div>' +
+        '<div class="content-filters"><select id="pub-filter-status">' + statusOpts + '</select><span class="muted small">队列模式：POST /api/publish/queue/next 领取下一个；单任务：POST /api/publish/tasks/{id}/claim；结果回填：POST /api/publish/tasks/{id}/result</span></div>' +
         (filtered.length ? filtered.map((p, i) => publicationCard(p, i)).join('')
           : '<div class="empty-card">' + (tasks.length ? '当前筛选条件下没有发布任务。' : '还没有发布任务。在上方选择一篇「审核通过」的文章，点击「生成发布任务」→ 发布主Agent 生成发布包、浏览器技能与操作计划。') + '</div>') +
       '</section>';
@@ -2002,6 +2168,60 @@
     }));
     $('#pub-filter-status').addEventListener('change', (e) => { PUB_FILTER.status = e.target.value; render(); });
     bindPublicationActions(tasks);
+    syncPubSelection(articles);
+    $$('.pub-select-cb', $('#app')).forEach((cb) => cb.addEventListener('change', () => {
+      const id = Number(cb.dataset.aid);
+      if (cb.checked) PUB_SELECTED.add(id); else PUB_SELECTED.delete(id);
+      syncPubSelection(articles);
+    }));
+    const allPub = $('#chk-pub-select-all');
+    if (allPub) allPub.addEventListener('change', () => {
+      $$('.pub-select-cb', $('#app')).forEach((cb) => {
+        if (cb.disabled) return;
+        cb.checked = allPub.checked;
+        const id = Number(cb.dataset.aid);
+        if (allPub.checked) PUB_SELECTED.add(id); else PUB_SELECTED.delete(id);
+      });
+      syncPubSelection(articles);
+    });
+    const bPub = $('#btn-batch-pub');
+    if (bPub) bPub.addEventListener('click', async () => {
+      const ids = Array.from(PUB_SELECTED);
+      if (!ids.length) return toast('请先勾选可发布文章', 'warn');
+      if (!confirm('批量生成 ' + ids.length + ' 个发布任务？每篇按其原平台进入发布队列；不会自动对外发布，仍需浏览器子Agent 逐条执行并人工确认。')) return;
+      const btn = bPub;
+      btn.disabled = true; btn.textContent = '创建中…';
+      try {
+        const r = await api('/publish/tasks/batch', { method: 'POST', body: { article_ids: ids } });
+        toast('批量发布任务：已创建 ' + r.created + ' / ' + r.total + (r.failed ? '，失败 ' + r.failed : ''), r.failed ? 'warn' : 'ok');
+        PUB_SELECTED.clear();
+        if (r.failed) showBatchResultModal('批量生成发布任务结果', r.tasks, 'article_id');
+        render();
+      } catch (e) { toast(e.message, 'err'); btn.disabled = false; btn.textContent = '批量生成发布任务'; }
+    });
+    const bNext = $('#btn-claim-next');
+    if (bNext) bNext.addEventListener('click', async () => {
+      try {
+        const r = await api('/publish/queue/next', { method: 'POST', body: { worker: 'browser-queue-worker' } });
+        if (!r.task) { toast(r.message || '队列中没有可领取的任务', 'warn'); render(); return; }
+        toast('已领取任务 #' + r.task.id + '（' + r.task.platform_label + '），可在下方任务卡「复制给浏览器子Agent」');
+        render();
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    const bQ = $('#btn-copy-queue-prompt');
+    if (bQ) bQ.addEventListener('click', async () => {
+      const base = location.origin;
+      const prompt = [
+        '你是 GEO「浏览器发布子Agent」。请先加载 workbuddy-browser-use 浏览器技能并遵守其安全规则，然后执行「发布队列」：',
+        '1) 循环调用 POST ' + base + '/api/publish/queue/next  body: {"worker":"workbuddy-queue"}，每次领取 1 个任务；task 为 null 时结束；',
+        '2) 按返回的 browser_skill / plan / package 在本机 Chrome（复用已登录会话）打开平台入口填写内容；',
+        '3) 未登录请暂停让我本人登录，不得代填验证码；对外点击「发布」前必须向我展示平台/账号/标题/预检提醒并取得明确确认，未确认则保存草稿（draft_saved）；',
+        '4) 完成后回填 POST ' + base + '/api/publish/tasks/{id}/result  body: {"status":"published|draft_saved|failed","url":"","post_id":"","note":"","worker":"workbuddy-queue"}；然后继续领取下一个任务，直到 task 为 null；',
+        '5) 同一平台同时只允许 1 个发布中任务，队列会自动跳过该平台的其它任务、先领取其它平台；不要绕过队列并发发布同一平台。',
+      ].join('\n');
+      const ok = await copyText(prompt);
+      toast(ok ? '已复制发布队列执行指令' : '复制失败', ok ? 'ok' : 'err');
+    });
   }
 
   /* ---------------- 效果监测（模块七：GEO 效果监测与反馈优化） ---------------- */
@@ -2045,6 +2265,11 @@
     const pubOpts = '<option value="">按发布时间自动切分</option>' + (av.publications || []).map((p) => '<option value="' + p.id + '"' + (String(EFFECT_FILTER.publicationId) === String(p.id) ? ' selected' : '') + '>#' + p.id + ' ' + esc(p.platform_label || p.platform) + ' · ' + esc(p.status) + '</option>').join('');
 
     const prep = data.baseline || {}, post = data.post || {}, comp = data.comparison || {};
+    const meas = data.measurement || {};
+    const mcomp = meas.comparison || {};
+    const cov = data.coverage || {};
+    const covRows = (cov.by_platform || []).map((x) =>
+      '<tr><td>' + esc(x.platform_label || x.platform) + '</td><td>' + esc(String(x.published || 0)) + '</td><td>' + esc(String(x.indexed || 0)) + '</td><td>' + esc(String(x.cited || 0)) + '</td></tr>').join('');
     const use = comp.available ? comp.post : post, baseUse = comp.available ? comp.baseline : prep;
     const defs = data.metric_definitions || [];
     const cards = defs.map((d) => {
@@ -2078,6 +2303,7 @@
       return '<tr><td class="small">' + fmtTime(t.created_at) + '</td>' +
         '<td><span class="tag-soft">' + (t.phase === 'post' ? '发布后' : '基线') + '</span></td>' +
         '<td>' + esc(t.engine) + '</td>' +
+        '<td>第 ' + esc(String(t.sample_index || 1)) + ' 次</td>' +
         '<td class="small">' + esc(t.question) + '</td>' +
         '<td>' + yn(m.brand_mentioned) + '</td><td>' + yn(m.model_mentioned) + '</td>' +
         '<td>' + yn(m.positive_recommendation) + '</td><td>' + yn(m.negative_mentioned) + '</td>' +
@@ -2110,6 +2336,13 @@
           (comp.available ? ' · 同问题集交集 ' + esc(String(comp.matched_question_count)) + ' 个（基线 ' + esc(String((comp.baseline || {}).sample_size || 0)) + ' / 发布后 ' + esc(String((comp.post || {}).sample_size || 0)) + '）' : '') +
         '</div>' +
       '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>采样充分性（重复采样）</h3><span class="muted small">GEO 回答非确定性：建议每引擎 × 每问题 × 每阶段 ≥ ' + esc(String(meas.min_repeats || 3)) + ' 次重复采样</span></div>' +
+        '<div class="muted small">基线每引擎样本：' + fmtCounts(meas.baseline_by_engine) + ' · 发布后每引擎样本：' + fmtCounts(meas.post_by_engine) + '</div>' +
+        (mcomp.warning
+          ? '<div class="art-warn" style="margin-top:8px"><div class="art-warn-title">⚠ ' + esc(mcomp.warning) + '</div></div>'
+          : '<div class="art-ok-line" style="margin-top:8px">✓ 配对样本重复采样达标（每引擎每阶段 ≥' + esc(String(meas.min_repeats || 3)) + ' 次）</div>') +
+      '</section>' +
       '<section class="stats-grid effect-rates">' + cards + '</section>' +
       '<section class="card">' +
         '<div class="cat-head"><h3>发布前后对比（' + (comp.available ? '同一问题集交集 · ' + esc(String(comp.matched_question_count)) + ' 个问题' : '尚未形成同问题集配对，以下为当前筛选下全部样本') + '）</h3>' +
@@ -2117,6 +2350,16 @@
         '<div class="tbl-wrap"><table class="tbl effect-tbl"><thead><tr>' +
           '<th style="width:130px">指标</th><th>计算公式 / 有效样本说明</th><th>发布前（基线）</th><th>发布后</th><th>变化</th>' +
         '</tr></thead><tbody>' + compRows + '</tbody></table></div>' +
+      '</section>' +
+      '<section class="card">' +
+        '<div class="cat-head"><h3>有效覆盖（发布 → 收录 → 被 AI 引用）</h3><span class="muted small">' + esc(cov.note || '') + '</span></div>' +
+        '<div class="stats-grid">' +
+          '<div class="stat"><div class="stat-num">' + esc(String(cov.published_count || 0)) + '</div><div class="stat-label">已发布有链接 URL</div></div>' +
+          '<div class="stat"><div class="stat-num">' + esc(String(cov.indexed_count || 0)) + '</div><div class="stat-label">已收录 URL（收录率 ' + effPct(cov.index_rate) + '）</div></div>' +
+          '<div class="stat"><div class="stat-num">' + esc(String(cov.cited_count || 0)) + '</div><div class="stat-label">被 AI 引用 URL（引用率 ' + effPct(cov.citation_rate) + '）</div></div>' +
+        '</div>' +
+        (covRows ? '<div class="tbl-wrap" style="margin-top:8px"><table class="tbl"><thead><tr><th>平台</th><th>已发布 URL</th><th>已收录</th><th>被 AI 引用</th></tr></thead><tbody>' + covRows + '</tbody></table></div>'
+          : '<div class="empty-card">暂无已发布链接。先在发布中心完成发布并回填链接；收录状态请在下方「收录监测」录入。</div>') +
       '</section>' +
       '<section class="card">' +
         '<div class="cat-head"><h3>收录监测 · 渠道内容收录情况</h3><span class="muted small">用于平台推荐信号（收录/未收录）与闭环反馈</span></div>' +
@@ -2131,8 +2374,16 @@
         '</div>' +
       '</section>' +
       '<section class="card">' +
+        '<div class="cat-head"><h3>站点 / 官方页 GEO 就绪度审计</h3><span class="muted small">只读检查：官网/官方参数页是否向 AI 爬虫开放、是否有 llms.txt / JSON-LD / 可提取正文（需公网可访问 URL）</span></div>' +
+        '<div class="row" style="align-items:center;gap:8px">' +
+          '<input id="site-audit-url" class="grow" placeholder="https://品牌官网/商品参数页（公网可访问）">' +
+          '<button class="btn btn-primary" id="btn-site-audit">开始审计</button>' +
+        '</div>' +
+        '<div id="site-audit-result" class="muted small" style="margin-top:8px">尚未审计。官网/官方参数页是 AI 最容易引用的自有信源，建议优先审计并补齐 robots、llms.txt、JSON-LD 与可提取正文。</div>' +
+      '</section>' +
+      '<section class="card">' +
         '<div class="cat-head"><h3>AI 复测趋势（发布前基线 → 发布后复测）</h3><span class="muted small">共 ' + (data.trend || []).length + ' 条分析记录</span></div>' +
-        (trendRows ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>阶段</th><th>AI 平台</th><th>问题</th><th>品牌提及</th><th>型号提及</th><th>正向</th><th>负面</th><th>首位</th><th>官方引用</th><th>我方内容引用</th><th>参数准确率</th></tr></thead><tbody>' + trendRows + '</tbody></table></div>'
+        (trendRows ? '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>时间</th><th>阶段</th><th>AI 平台</th><th>采样</th><th>问题</th><th>品牌提及</th><th>型号提及</th><th>正向</th><th>负面</th><th>首位</th><th>官方引用</th><th>我方内容引用</th><th>参数准确率</th></tr></thead><tbody>' + trendRows + '</tbody></table></div>'
           : '<div class="empty-card">暂无 AI 分析记录。请先到「AI 推荐分析」录入基线回答与发布后复测回答（相同问题集），系统会自动对比。</div>') +
       '</section>';
 
@@ -2189,6 +2440,21 @@
         toast('已添加收录监测记录');
         rerender();
       } catch (e) { toast(e.message, 'err'); }
+    });
+    const bAudit = $('#btn-site-audit');
+    if (bAudit) bAudit.addEventListener('click', async () => {
+      const url = (($('#site-audit-url') && $('#site-audit-url').value) || '').trim();
+      if (!url) return toast('请输入要审计的 URL（如官网商品参数页）', 'warn');
+      const box = $('#site-audit-result');
+      const btn = bAudit;
+      btn.disabled = true; btn.textContent = '审计中…';
+      if (box) box.innerHTML = '审计中…（抓取页面 + robots.txt + llms.txt + sitemap）';
+      try {
+        const r = await api('/geo/site-audit', { method: 'POST', body: { url: url } });
+        if (box) box.innerHTML = renderSiteAudit(r);
+      } catch (e) {
+        if (box) box.innerHTML = '<span class="art-warn-flag">审计失败：' + esc(e.message) + '</span>';
+      } finally { btn.disabled = false; btn.textContent = '开始审计'; }
     });
   }
 

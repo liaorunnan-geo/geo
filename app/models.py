@@ -171,6 +171,7 @@ class AiAnalysisRun(Base):
     question_id = Column(Integer, nullable=True, index=True)   # 关联问题库问题
     phase = Column(String(16), default="baseline")             # baseline 基线 / post 发布后 / adhoc
     test_batch = Column(String(64), default="")                # 同问题集测试批次
+    sample_index = Column(Integer, default=1)                  # 同问题同引擎同阶段的第几次重复采样（N≥3）
     brand_mentioned = Column(Boolean, default=False)
     model_mentioned = Column(Boolean, default=False)
     positive_recommendation = Column(Boolean, default=False)
