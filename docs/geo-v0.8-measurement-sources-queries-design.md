@@ -79,10 +79,30 @@
 
 当前问题库由 LLM 从商品知识库反向生成（30~50 条，5~10 重点），不是真实用户提问分布；导致采样问题与内容选题可能与真实需求脱节。
 
+### 2.1.1 意图词五维（2027-01-02 补充，依据 BV1vdb36vEGT p8）
+
+> 参考视频《【生成引擎优化GEO】从零基础到实战…》p08「从SEO到GEO，从长尾词到意图词」：SEO 长尾词是**词组匹配**（标题塞关键词），GEO 意图词是**语义理解**（覆盖用户没说出口的地点/条件/预算/功能/情绪/目标）。详见 `docs/geo-intent-keywords-guide.md`。
+
+问题采集/生成必须同时做**五维意图分类**（不能只抽关键词）：
+
+| intent_dimension | 内容形态 content_form | 视频提到的发布平台 |
+|---|---|---|
+| task 任务 | 保姆级实操手册/分步教程 | 官网、百度百家、百度经验、知乎、小红书 |
+| scene 场景 | 场景化叙事/故事/指南 | 小红书、公众号、携程、马蜂窝（旅游类） |
+| comparison 比较与决策 | 对比文/评测（A vs B） | 什么值得买、B站、行业垂直媒体 |
+| emotion 情感与求助 | 情绪安抚 + 应急预案 | 公众号、小红书、豆瓣小组、微博、百度贴吧 |
+| result 结果与定义 | 成功案例/逆袭/新品发布/排行榜 | 新闻媒体、雪球（财经商业）、领英（职业）、知识星球 |
+
+- 每条问题必须带 `intent_dimension`；`intent_elements_json` 记录地点/条件/预算/功能/情绪/目标；`content_form`、`channel_suggestion` 由五维推导；
+- 五维各至少 10 条、合计约 100 条（与第一支视频「问题矩阵+FAQ 100 条」一致）；真实下拉/客服/电商导入为主，LLM fan-out 只作辅助；
+- 内容生成按 `intent_dimension` 选模板：任务→步骤教程；场景→故事+场景要素；比较→对比表；情感→共情+应急方案；结果→真实案例/榜单/新品；
+- 合规：情感维度不能只有标题党/恐吓，必须有可执行方案；结果维度必须真实证据/排名依据；比较维度只用可核验数据（事实核验）；
+- 指标：问题覆盖、AI 提及/引用/推荐按 `intent_dimension` 拆分。
+
 ### 2.2 数据模型
 
-- 新增 `query_signals` 表：`id, product_id, source(baidu_suggest/bing_suggest/360_suggest/sogou_suggest/platform_search/customer_service/import/ai_fanout), seed, query, rank, freq, intent, funnel_stage, meta_json, fetched_at`；
-- `user_questions` 扩展：`source` 允许上述值 + 原 `llm/rule/manual`；新增 `parent_question_id`（fan-out 子问题）、`funnel_stage`（discovery/comparison/use_case/brand/alternative/transaction）、`signals_json`（来源/排名/频次）、`source_ref`；
+- 新增 `query_signals` 表：`id, product_id, source(baidu_suggest/bing_suggest/360_suggest/sogou_suggest/platform_search/customer_service/import/ai_fanout), seed, query, rank, freq, intent, intent_dimension(task/scene/comparison/emotion/result), intent_elements_json, funnel_stage, meta_json, fetched_at`；
+- `user_questions` 扩展：`source` 允许上述值 + 原 `llm/rule/manual`；新增 `parent_question_id`（fan-out 子问题）、`intent_dimension`（task/scene/comparison/emotion/result）、`intent_elements_json`、`content_form`、`channel_suggestion`、`funnel_stage`（discovery/comparison/use_case/brand/alternative/transaction）、`signals_json`（来源/排名/频次）、`source_ref`；
 - 迁移：幂等加列（`migrate.py`）。
 
 ### 2.3 采集器（`app/agent/query_collector.py`）
@@ -101,7 +121,7 @@
 ### 2.4 清洗、聚类、优先级
 
 - 归一化去重（标点/空格/同义）；合并跨来源同问；
-- 意图映射到现有 7 类（价格/静音/节能/场景/对比/选购/功能）；新增 funnel_stage；
+- 意图映射到现有 7 类（价格/静音/节能/场景/对比/选购/功能）+ 五维 `intent_dimension`（任务/场景/比较与决策/情感与求助/结果与定义）+ `intent_elements_json` + `content_form`；保留 funnel_stage；
 - 打分（可解释）：`score = 来源权重×排名/频次 + 业务价值 + 当前 AI 缺口（基线未提及/竞品主导/负面） - 内容成本`；
 - 重点问题选 5~10 个（用于采样）；内容选题选 10~20 个；
 - 覆盖回执：每个问题关联目标文章/已发布 URL/是否被引用；输出 `question_coverage`（无内容的问题清单）。
